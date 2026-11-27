@@ -72,6 +72,7 @@ fn big_input(newest: &str) -> ContextInput {
         answer: String::new(),
         session: String::new(),
         known: vec![],
+        instructions: vec![],
         now_ms: NOW,
     }
 }

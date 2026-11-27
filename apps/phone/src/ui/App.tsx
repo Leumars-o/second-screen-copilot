@@ -6,12 +6,13 @@ import { connect, defaultDeviceName, forgetPairing, loadPairing, pairFromQr, tak
 import { browserVibrate } from "../lib/vibrate";
 import { AnswerCard } from "./AnswerCard";
 import { FollowUp } from "./FollowUp";
+import { InstructionsScreen } from "./InstructionsScreen";
 import { MemoryScreen } from "./MemoryScreen";
 import { HealthLine, LogsScreen, healthLine, useNow } from "./LogsScreen";
 import { PairScreen } from "./PairScreen";
 import { ContactsScreen, SummaryScreen } from "./SummaryScreen";
 
-type Screen = "live" | "summary" | "memory" | "contacts" | "logs";
+type Screen = "live" | "summary" | "instructions" | "memory" | "contacts" | "logs";
 
 const ATTEMPTS_KEPT = 8;
 
@@ -139,11 +140,16 @@ export function App() {
         // CR-23: fresh status + log backlog on every (re)connect. Only once the PC knows this
         // phone: "connected" fires before the pair.hello goes out, and a sealed frame ahead of
         // the hello is garbage to the PC. A new pairing syncs from onPaired instead.
-        if (s.state === "connected" && stored.confirmed) void copilot.syncAgent();
+        // CR-24: and the instruction list, so the Live screen knows what is on.
+        if (s.state === "connected" && stored.confirmed) {
+          void copilot.syncAgent();
+          void copilot.listInstructions();
+        }
       },
       onPaired: () => {
         setPaired(true);
         void copilot.syncAgent();
+        void copilot.listInstructions();
       },
       onAttempt: (a) => setAttempts((prev) => [...prev, a].slice(-ATTEMPTS_KEPT)),
     });
@@ -220,6 +226,7 @@ export function App() {
   const pinned = older.filter((a) => a.pinned);
   const pendingContacts = state.summaries.flatMap((s) => s.contact_suggestions).filter((c) => state.confirmedContacts[c.id] === undefined).length;
   const lastThem = [...state.transcript].reverse().find((t) => t.speaker === "them");
+  const instructionsOn = (state.instructions ?? []).filter((i) => i.active).length;
 
   return (
     <main className="app">
@@ -229,6 +236,11 @@ export function App() {
       {screen === "live" && (
         <section className="screen live" data-testid="live-screen">
           {state.session && <p className="session muted small">{state.session.mode === "local" ? "Local mode" : "Cloud mode"} · {state.session.profile_id}</p>}
+          {instructionsOn > 0 && (
+            <button type="button" className="link small" onClick={() => setScreen("instructions")} data-testid="instructions-on-live">
+              {instructionsOn === 1 ? "1 instruction on" : `${instructionsOn} instructions on`}
+            </button>
+          )}
           <button
             type="button"
             className="primary read-screen"
@@ -277,6 +289,9 @@ export function App() {
         </section>
       )}
       {screen === "summary" && <SummaryScreen copilot={copilot} summaries={state.summaries} confirmed={state.confirmedContacts} />}
+      {screen === "instructions" && (
+        <InstructionsScreen copilot={copilot} items={state.instructions} notice={state.instructionNotice} online={online} />
+      )}
       {screen === "memory" && <MemoryScreen copilot={copilot} items={state.memory} online={online} />}
       {screen === "contacts" && <ContactsScreen copilot={copilot} summaries={state.summaries} confirmed={state.confirmedContacts} />}
       {screen === "logs" && (
@@ -288,6 +303,7 @@ export function App() {
           [
             ["live", "Live"],
             ["summary", "Summary"],
+            ["instructions", instructionsOn ? `Instructions ${instructionsOn}` : "Instructions"],
             ["memory", "Memory"],
             ["contacts", pendingContacts ? `Contacts ${pendingContacts}` : "Contacts"],
             ["logs", state.agentStatus && state.agentStatus.health !== "ok" ? "Logs •" : "Logs"],

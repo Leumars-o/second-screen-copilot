@@ -136,7 +136,7 @@ impl AnswerRouter {
     /// Full answer: classified deltas to `tx`, parsed card in the result.
     ///
     /// `Tier::Strong` with a strong model configured: fast cues first, then the strong model streams
-    /// the detail from `detail_prompt(cues)` (typically `expand.v1` with the cues as `{{answer}}`).
+    /// the detail from `detail_prompt(cues)` (typically `expand.v2` with the cues as `{{answer}}`).
     /// Without a strong model, or for `Fast` / `None` (the hotkey always answers), the fast chain
     /// writes the whole answer.
     pub async fn answer<F>(

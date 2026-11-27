@@ -20,6 +20,7 @@ import {
   type AnswerEnd,
   type AnswerStart,
   type Command,
+  type InstructionList,
   type MemorySnapshot,
   type Outgoing,
   type QrPayload,
@@ -220,8 +221,66 @@ export class MockPc {
     await this.send({ type: "agent.log", payload: { entries } });
   }
 
+  /** CR-24: saved instructions, newest first (`active` is per session, like the real PC). */
+  instructions: InstructionList["items"] = [];
+  private instructionRev = 0;
+  /** CR-24: make the next "instruction.screen" fail like a denied capture. */
+  failNextInstructionScreen = false;
+
+  /** One part per item (exercises the phone's multi-part assembly); `notice` on part 0. */
+  async sendInstructions(notice?: string): Promise<void> {
+    const rev = ++this.instructionRev;
+    const items = this.instructions;
+    const parts = Math.max(1, items.length);
+    for (let k = 0; k < parts; k++) {
+      const payload: InstructionList = { rev, part: k, parts, items: items.slice(k, k + 1) };
+      if (k === 0 && notice) payload.notice = notice;
+      await this.send({ type: "instruction.list", payload });
+    }
+  }
+
+  private addInstruction(item: Omit<InstructionList["items"][number], "id" | "active" | "created_at" | "updated_at">): void {
+    const now = Date.now();
+    this.instructions.unshift({ id: randomUUID(), active: true, created_at: now, updated_at: now, ...item });
+  }
+
   private async onCommand(c: Command): Promise<unknown> {
     switch (c.action) {
+      case "instruction.list":
+        return this.sendInstructions();
+      case "instruction.add": {
+        const title = (c.title ?? c.text.split("\n").find((l) => l.trim()) ?? "Instruction").trim().slice(0, 60);
+        this.addInstruction({ kind: "text", title, body: c.text, has_image: false });
+        return this.sendInstructions();
+      }
+      case "instruction.screen":
+        if (this.failNextInstructionScreen) {
+          this.failNextInstructionScreen = false;
+          return this.sendInstructions("Couldn't capture the screen: Screen Recording permission is off");
+        }
+        this.addInstruction({
+          kind: "screen",
+          title: "Notion — Interview prep",
+          body: "Answer in the STAR format.",
+          has_image: true,
+          thumb: "data:image/jpeg;base64,/9j/2Q==",
+        });
+        return this.sendInstructions();
+      case "instruction.update": {
+        const i = this.instructions.find((x) => x.id === c.id);
+        if (!i) return this.sendInstructions("That instruction no longer exists.");
+        Object.assign(i, { title: c.title, body: c.body, updated_at: Date.now() });
+        return this.sendInstructions();
+      }
+      case "instruction.set_active": {
+        const i = this.instructions.find((x) => x.id === c.id);
+        if (!i) return this.sendInstructions("That instruction no longer exists.");
+        i.active = c.active;
+        return this.sendInstructions();
+      }
+      case "instruction.delete":
+        this.instructions = this.instructions.filter((x) => x.id !== c.id);
+        return this.sendInstructions();
       case "agent.sync":
         await this.sendStatus();
         return this.send({ type: "agent.log", payload: { entries: this.agentLogs.slice(-200) } });
@@ -286,6 +345,11 @@ export class MockPc {
   async endSession(summary?: Partial<SessionSummary>): Promise<void> {
     const id = this.sessionId ?? randomUUID();
     await this.send({ type: "session.end", payload: { session_id: id, reason: "user" } });
+    // CR-24: the session's end turns every instruction off (they stay saved).
+    if (this.instructions.some((i) => i.active)) {
+      for (const i of this.instructions) i.active = false;
+      await this.sendInstructions();
+    }
     await this.send({
       type: "session.summary",
       payload: {
@@ -367,6 +431,11 @@ export class MockPc {
             return json(await this.sendStatus(body as Partial<AgentStatus>));
           case "/__mock/log":
             return json(await this.sendLog((body.entries ?? []) as AgentLog["entries"]));
+          case "/__mock/instructions":
+            return json(this.instructions);
+          case "/__mock/instructions/fail-screen":
+            this.failNextInstructionScreen = true;
+            return json({ ok: true });
           case "/__mock/drop":
             this.socket?.terminate();
             return json({ ok: true });

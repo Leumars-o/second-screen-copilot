@@ -78,6 +78,43 @@
       "required": ["action", "id"],
       "properties": { "action": { "const": "memory.delete" }, "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" } }
     },
+    { "type": "object", "additionalProperties": false, "required": ["action"], "description": "CR-24: send instruction.list now.", "properties": { "action": { "const": "instruction.list" } } },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["action", "text"],
+      "description": "CR-24: save a typed instruction and turn it on for this session. No title = its first line.",
+      "properties": {
+        "action": { "const": "instruction.add" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 8000 }
+      }
+    },
+    { "type": "object", "additionalProperties": false, "required": ["action"], "description": "CR-24: capture the PC's focused window, save it as an instruction and turn it on for this session.", "properties": { "action": { "const": "instruction.screen" } } },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["action", "id", "title", "body"],
+      "properties": {
+        "action": { "const": "instruction.update" },
+        "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "body": { "type": "string", "maxLength": 8000 }
+      }
+    },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["action", "id", "active"],
+      "description": "CR-24: turn an instruction on (for the rest of this session) or off.",
+      "properties": {
+        "action": { "const": "instruction.set_active" },
+        "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+        "active": { "type": "boolean" }
+      }
+    },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["action", "id"],
+      "properties": { "action": { "const": "instruction.delete" }, "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" } }
+    },
     {
       "type": "object", "additionalProperties": false,
       "required": ["action", "suggestion_id", "accept"],

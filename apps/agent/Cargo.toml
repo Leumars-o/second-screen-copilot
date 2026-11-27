@@ -22,6 +22,7 @@ tauri-build = { version = "2", features = [] }
 ssc-core.workspace = true
 ssc-pipeline = { path = "../../crates/ssc-pipeline" }
 ssc-memory = { path = "../../crates/ssc-memory" }
+base64 = "0.22"
 ssc-crypto = { path = "../../crates/ssc-crypto" }
 ssc-transport = { path = "../../crates/ssc-transport" }
 serde.workspace = true

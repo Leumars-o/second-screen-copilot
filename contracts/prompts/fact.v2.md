@@ -15,6 +15,7 @@ About the user:
 
 Profile: {{profile_name}}
 {{profile_instructions}}
+{{instructions}}
 <<<DYNAMIC>>>
 Documents:
 {{docs}}

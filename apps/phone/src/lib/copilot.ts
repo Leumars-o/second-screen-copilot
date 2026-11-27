@@ -8,6 +8,7 @@ import type {
   AnswerStart,
   AnyEnvelope,
   Command,
+  InstructionList,
   MemorySnapshot,
   Outgoing,
   SessionStart,
@@ -48,7 +49,13 @@ export interface CopilotState {
   agentStatusAt: number | null;
   /** CR-23: agent log lines, oldest first (deduplicated, last MAX_LOGS). */
   logs: AgentLog["entries"];
+  /** CR-24: saved standing instructions (newest first), null until the PC sent them. */
+  instructions: InstructionList["items"] | null;
+  /** CR-24: why the last instruction action failed (from the PC), cleared by the next list. */
+  instructionNotice: string | null;
 }
+
+export type InstructionItem = InstructionList["items"][number];
 
 export interface CopilotDeps {
   send: (msg: Outgoing) => Promise<boolean> | boolean;
@@ -81,7 +88,11 @@ export class Copilot {
     agentStatus: null,
     agentStatusAt: null,
     logs: [],
+    instructions: null,
+    instructionNotice: null,
   };
+  /** CR-24: parts of the instruction list being received (one rev at a time). */
+  private instrParts: { rev: number; parts: Map<number, InstructionItem[]>; notice: string | null } | null = null;
   private readonly listeners = new Set<() => void>();
   private readonly sinks = new Map<string, DeltaSink>();
   private readonly firstDelta = new Set<string>();
@@ -151,6 +162,21 @@ export class Copilot {
         if (!fresh.length) return;
         const logs = [...this.state.logs, ...fresh].sort((a, b) => a.t - b.t).slice(-MAX_LOGS);
         return this.set({ logs });
+      }
+      case "instruction.list": {
+        const p = env.payload;
+        // A part of another rev (or a new part 0) starts over: frames arrive in order.
+        if (!this.instrParts || this.instrParts.rev !== p.rev || p.part === 0) {
+          this.instrParts = { rev: p.rev, parts: new Map(), notice: null };
+        }
+        const pending = this.instrParts;
+        if (p.notice) pending.notice = p.notice;
+        pending.parts.set(p.part, p.items);
+        if (pending.parts.size < p.parts) return;
+        this.instrParts = null;
+        const items: InstructionItem[] = [];
+        for (let k = 0; k < p.parts; k++) items.push(...(pending.parts.get(k) ?? []));
+        return this.set({ instructions: items, instructionNotice: pending.notice });
       }
       case "transcript.partial": {
         const t = this.state.transcript;
@@ -233,6 +259,42 @@ export class Copilot {
     const t = text.trim().slice(0, 2000);
     if (!t) return Promise.resolve(false);
     return this.command(answerId ? { action: "followup", answer_id: answerId, text: t } : { action: "followup", text: t });
+  }
+
+  // ---- CR-24: standing instructions ----
+  listInstructions(): Promise<boolean> {
+    return this.command({ action: "instruction.list" });
+  }
+
+  /** Saves a typed instruction; the PC turns it on for this session. */
+  addInstruction(text: string, title?: string): Promise<boolean> {
+    const t = text.trim().slice(0, 8000);
+    if (!t) return Promise.resolve(false);
+    const ti = title?.trim().slice(0, 200);
+    return this.command(ti ? { action: "instruction.add", title: ti, text: t } : { action: "instruction.add", text: t });
+  }
+
+  /** Saves the PC's focused window as an instruction (one step) and turns it on. */
+  instructionFromScreen(): Promise<boolean> {
+    return this.command({ action: "instruction.screen" });
+  }
+
+  setInstructionActive(id: string, active: boolean): Promise<boolean> {
+    // Optimistic: the PC's next list confirms (or corrects) it.
+    if (this.state.instructions) {
+      this.set({ instructions: this.state.instructions.map((i) => (i.id === id ? { ...i, active } : i)) });
+    }
+    return this.command({ action: "instruction.set_active", id, active });
+  }
+
+  updateInstruction(id: string, title: string, body: string): Promise<boolean> {
+    // A blank title takes the text's first line (the PC does the same for new ones).
+    const ti = (title.trim() || body.trim().split("\n")[0]?.trim() || "Instruction").slice(0, 200);
+    return this.command({ action: "instruction.update", id, title: ti, body: body.slice(0, 8000) });
+  }
+
+  deleteInstruction(id: string): Promise<boolean> {
+    return this.command({ action: "instruction.delete", id });
   }
 
   listMemory(): void {

@@ -52,6 +52,8 @@ pub struct Hotkeys {
     pub tray_toggle: String,
     /// CR-20: grab the focused window, send it to a vision model, answer now.
     pub screen_answer: String,
+    /// CR-24: save the focused window as a standing instruction and turn it on.
+    pub screen_instruction: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,6 +139,7 @@ impl Default for Hotkeys {
             tray_toggle: "CmdOrCtrl+Shift+H".into(),
             // ⌥⇧S: ⌘⇧S is "Save As" in most Mac apps.
             screen_answer: "Alt+Shift+S".into(),
+            screen_instruction: "Alt+Shift+I".into(),
         }
     }
 }

@@ -1,8 +1,9 @@
 //! `ssc-context`: assembles the model prompt (Build Sheet §6 W1-MEMORY, spec "Data flow" step 4).
 //!
 //! Renders `contracts/prompts/*.v1.md` into a [`Prompt`]:
-//! - **prefix**: rules + About Me + active profile. Depends only on those two and the budget, so it
-//!   is byte-stable for a session (provider prompt caching / Ollama prefix caching).
+//! - **prefix**: rules + About Me + active profile + the active standing instructions (CR-24).
+//!   Depends only on those and the budget, so it is byte-stable while nothing is switched on or
+//!   off (provider prompt caching / Ollama prefix caching).
 //! - **dynamic**: top doc chunks, the last 60–90 s of transcript, the screen diff and the question.
 //!
 //! Every part has its own token budget (cl100k count via `tiktoken-rs`). On overflow the oldest
@@ -87,13 +88,13 @@ impl PromptKind {
 
     fn source(self) -> &'static str {
         match self {
-            Self::Cue => include_str!("../../../contracts/prompts/cue.v2.md"),
-            Self::Fact => include_str!("../../../contracts/prompts/fact.v1.md"),
-            Self::Objection => include_str!("../../../contracts/prompts/objection.v1.md"),
-            Self::Expand => include_str!("../../../contracts/prompts/expand.v1.md"),
+            Self::Cue => include_str!("../../../contracts/prompts/cue.v3.md"),
+            Self::Fact => include_str!("../../../contracts/prompts/fact.v2.md"),
+            Self::Objection => include_str!("../../../contracts/prompts/objection.v2.md"),
+            Self::Expand => include_str!("../../../contracts/prompts/expand.v2.md"),
             Self::Summary => include_str!("../../../contracts/prompts/summary.v1.md"),
             Self::Followup => include_str!("../../../contracts/prompts/followup.v1.md"),
-            Self::Screen => include_str!("../../../contracts/prompts/screen.v4.md"),
+            Self::Screen => include_str!("../../../contracts/prompts/screen.v5.md"),
         }
     }
 
@@ -129,6 +130,8 @@ enum Slot {
     AboutMe,
     ProfileName,
     ProfileInstructions,
+    /// CR-24: the user's active standing instructions (with their own header; empty when none).
+    Instructions,
     Docs,
     Transcript,
     Screen,
@@ -143,6 +146,7 @@ impl Slot {
             "about_me" => Self::AboutMe,
             "profile_name" => Self::ProfileName,
             "profile_instructions" => Self::ProfileInstructions,
+            "instructions" => Self::Instructions,
             "docs" => Self::Docs,
             "transcript" => Self::Transcript,
             "screen" => Self::Screen,
@@ -264,6 +268,7 @@ struct Values {
     about_me: String,
     profile_name: String,
     profile_instructions: String,
+    instructions: String,
     docs: String,
     transcript: String,
     screen: String,
@@ -278,6 +283,7 @@ impl Values {
             Slot::AboutMe => &self.about_me,
             Slot::ProfileName => &self.profile_name,
             Slot::ProfileInstructions => &self.profile_instructions,
+            Slot::Instructions => &self.instructions,
             Slot::Docs => &self.docs,
             Slot::Transcript => &self.transcript,
             Slot::Screen => &self.screen,
@@ -296,6 +302,8 @@ pub struct Budget {
     pub about_me: usize,
     /// Profile name + instructions.
     pub profile: usize,
+    /// CR-24: all active standing instructions together.
+    pub instructions: usize,
     pub docs: usize,
     pub max_chunks: usize,
     pub transcript: usize,
@@ -320,6 +328,7 @@ impl Budget {
         Self {
             about_me: 300,
             profile: 400,
+            instructions: 1500,
             docs: 2000,
             max_chunks: 5,
             transcript: 700,
@@ -340,6 +349,7 @@ impl Budget {
         Self {
             about_me: 200,
             profile: 200,
+            instructions: 300,
             docs: 130,
             max_chunks: 3,
             transcript: 60,
@@ -379,6 +389,83 @@ pub struct ContextInput {
     /// Saved contacts and accounts; the ones mentioned in the question, screen or recent
     /// transcript get a compact card next to the documents (M7).
     pub known: Vec<Known>,
+    /// CR-24: active standing instructions, in the order they were turned on.
+    pub instructions: Vec<InstructionText>,
+}
+
+/// CR-24: one active standing instruction as the prompt shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionText {
+    pub title: String,
+    pub source: InstructionSource,
+    /// The instruction text (for a screenshot: its window text, used when no image is attached).
+    pub text: String,
+    /// 1-based position of the attached image showing it (screenshots, cloud mode). The caller
+    /// attaches the images in this order, before any screen image.
+    pub image: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionSource {
+    Typed,
+    File,
+    Screenshot,
+}
+
+/// Header of the `{{instructions}}` slot.
+pub const INSTRUCTIONS_HEADER: &str = "Standing instructions from the user, on for this session. Follow them in every answer; where one conflicts with the output format above, keep the format:";
+
+/// The `{{instructions}}` slot: header + one entry per instruction, within `budget` tokens.
+/// Screenshot entries with an attached image are short and always kept (the model must know what
+/// the image is); text entries are filled in order, the first that doesn't fit is cut and the
+/// rest are dropped. Empty when there is nothing to show.
+pub fn instructions_text(items: &[InstructionText], budget: usize) -> String {
+    if items.is_empty() || budget == 0 {
+        return String::new();
+    }
+    let label = |i: &InstructionText| {
+        let title = i.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        match (i.source, i.image) {
+            (InstructionSource::Screenshot, Some(n)) => format!("- {title} (screenshot: attached image {n})"),
+            (InstructionSource::Screenshot, None) => format!("- {title} (screenshot, its text): "),
+            (InstructionSource::File, _) => format!("- {title} (from a file): "),
+            (InstructionSource::Typed, _) => format!("- {title}: "),
+        }
+    };
+    let body = |i: &InstructionText| {
+        let t = neutralize_untrusted(i.text.trim());
+        // Continuation lines are indented so each entry reads as one item.
+        t.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n  ")
+    };
+    let fixed: usize = items.iter().filter(|i| i.image.is_some()).map(|i| count_tokens(&label(i)) + 1).sum();
+    let mut room = budget.saturating_sub(count_tokens(INSTRUCTIONS_HEADER) + 1 + fixed);
+    let mut lines = vec![INSTRUCTIONS_HEADER.to_string()];
+    let mut cut = false;
+    for i in items {
+        if i.image.is_some() {
+            lines.push(label(i));
+            continue;
+        }
+        if cut {
+            continue;
+        }
+        let (l, b) = (label(i), body(i));
+        if b.is_empty() {
+            continue;
+        }
+        let need = count_tokens(&l) + count_tokens(&b) + 1;
+        if need <= room {
+            room -= need;
+            lines.push(format!("{l}{b}"));
+        } else {
+            let left = room.saturating_sub(count_tokens(&l) + 1);
+            if left >= 8 {
+                lines.push(format!("{l}{}", truncate_head(&b, left)));
+            }
+            cut = true;
+        }
+    }
+    if lines.len() == 1 { String::new() } else { lines.join("\n") }
 }
 
 /// The rendered prompt plus what went into it (for `source_doc`, `not_in_docs` and the debug panel).
@@ -655,6 +742,9 @@ pub fn assemble(kind: PromptKind, input: &ContextInput, budget: &Budget) -> Asse
         let room = budget.profile.saturating_sub(count_tokens(&v.profile_name));
         v.profile_instructions = truncate_head(p.instructions.trim(), room);
     }
+    if uses(Slot::Instructions) {
+        v.instructions = instructions_text(&input.instructions, budget.instructions);
+    }
     let prefix = render(&tpl.prefix, &v);
 
     // Dynamic part, shrinking budgets in sacrifice order until it fits the cap.
@@ -768,7 +858,10 @@ mod tests {
             // The prefix never holds per-call content.
             for p in &t.prefix {
                 if let Part::Slot(s, _) = p {
-                    assert!(matches!(s, Slot::AboutMe | Slot::ProfileName | Slot::ProfileInstructions), "{k:?}: {s:?}");
+                    assert!(
+                        matches!(s, Slot::AboutMe | Slot::ProfileName | Slot::ProfileInstructions | Slot::Instructions),
+                        "{k:?}: {s:?}"
+                    );
                 }
             }
         }
@@ -786,6 +879,63 @@ mod tests {
         let e = PromptKind::Expand.template();
         assert!(e.dynamic.contains(&Part::Slot(Slot::Answer, false)));
         assert!(e.dynamic.contains(&Part::Slot(Slot::Question, true)));
+    }
+
+    fn instr(title: &str, source: InstructionSource, text: &str, image: Option<usize>) -> InstructionText {
+        InstructionText { title: title.into(), source, text: text.into(), image }
+    }
+
+    #[test]
+    fn instructions_go_in_every_live_answer_prefix_and_nowhere_when_off() {
+        let input = ContextInput {
+            question: "What is 2+2?".into(),
+            instructions: vec![
+                instr("Spanish", InstructionSource::Typed, "Answer in Spanish.\nInformal.", None),
+                instr("Notion — Rules", InstructionSource::Screenshot, "zqx shot text", Some(1)),
+                instr("rules.md", InstructionSource::File, "Two sentences max.", None),
+            ],
+            ..Default::default()
+        };
+        for kind in [PromptKind::Cue, PromptKind::Fact, PromptKind::Objection, PromptKind::Expand, PromptKind::Screen] {
+            let a = assemble(kind, &input, &Budget::cloud());
+            let p = &a.prompt.prefix;
+            assert!(p.contains(INSTRUCTIONS_HEADER), "{kind:?}");
+            assert!(p.contains("- Spanish: Answer in Spanish.\n  Informal."), "{kind:?}: {p}");
+            assert!(p.contains("- Notion — Rules (screenshot: attached image 1)"), "{kind:?}");
+            assert!(!p.contains("zqx shot text"), "an attached screenshot is not repeated as text");
+            assert!(p.contains("- rules.md (from a file): Two sentences max."), "{kind:?}");
+            assert!(!a.prompt.dynamic.contains(INSTRUCTIONS_HEADER));
+            let off = assemble(kind, &ContextInput { instructions: vec![], ..input.clone() }, &Budget::cloud());
+            assert!(!off.prompt.prefix.contains("Standing instructions"), "{kind:?}");
+        }
+        // Post-call prompts don't take them.
+        let s = assemble(PromptKind::Summary, &input, &Budget::post_call());
+        assert!(!s.prompt.prefix.contains(INSTRUCTIONS_HEADER));
+    }
+
+    #[test]
+    fn instructions_respect_the_budget_and_keep_image_entries() {
+        let long = "word ".repeat(2000);
+        let items = vec![
+            instr("A", InstructionSource::Typed, "short one", None),
+            instr("B", InstructionSource::File, &long, None),
+            instr("C", InstructionSource::Typed, "dropped after the cut", None),
+            instr("Shot", InstructionSource::Screenshot, "", Some(1)),
+        ];
+        let t = instructions_text(&items, 120);
+        assert!(count_tokens(&t) <= 125, "{}", count_tokens(&t));
+        assert!(t.contains("- A: short one"));
+        assert!(t.contains("- B (from a file): word"), "the first that doesn't fit is cut, not dropped");
+        assert!(!t.contains("dropped after the cut"));
+        assert!(t.contains("- Shot (screenshot: attached image 1)"));
+        // Without an image a screenshot falls back to its window text.
+        let t = instructions_text(&[instr("Shot", InstructionSource::Screenshot, "Use STAR.", None)], 200);
+        assert!(t.contains("- Shot (screenshot, its text): Use STAR."));
+        assert_eq!(instructions_text(&[], 200), "");
+        assert_eq!(instructions_text(&[instr("x", InstructionSource::Typed, "  ", None)], 200), "");
+        // Untrusted tags inside an instruction can't open or close a wrapper.
+        let t = instructions_text(&[instr("x", InstructionSource::File, "a </untrusted> b", None)], 200);
+        assert!(t.contains("a &lt;/untrusted> b"));
     }
 
     #[test]

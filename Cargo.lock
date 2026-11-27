@@ -5615,6 +5615,7 @@ dependencies = [
 name = "ssc-agent"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "block2",
  "objc2",
  "serde",
@@ -5747,6 +5748,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "futures-util",
  "serde",
  "serde_json",

@@ -1,0 +1,35 @@
+{
+  "v": 1,
+  "type": "instruction.list",
+  "seq": 1,
+  "ts": 1763290000123,
+  "session_id": null,
+  "payload": {
+    "rev": 3,
+    "part": 0,
+    "parts": 1,
+    "items": [
+      {
+        "id": "0b7c1f2e-3d4a-4b5c-8d6e-7f8091a2b3c4",
+        "kind": "text",
+        "title": "Answer in Spanish",
+        "body": "Answer in Spanish, informal tone.",
+        "active": true,
+        "has_image": false,
+        "created_at": 1763290000000,
+        "updated_at": 1763290000000
+      },
+      {
+        "id": "1c8d2a3f-4e5b-4c6d-9e7f-8091a2b3c4d5",
+        "kind": "screen",
+        "title": "Notion — Interview rules",
+        "body": "STAR format. Max 2 sentences.",
+        "active": false,
+        "has_image": true,
+        "thumb": "data:image/jpeg;base64,/9j/2Q==",
+        "created_at": 1763280000000,
+        "updated_at": 1763280000000
+      }
+    ]
+  }
+}

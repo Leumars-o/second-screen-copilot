@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "type": "instruction.list",
+  "seq": 1,
+  "ts": 1763290000123,
+  "session_id": null,
+  "payload": {
+    "part": 0,
+    "parts": 1,
+    "items": []
+  }
+}

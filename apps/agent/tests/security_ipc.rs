@@ -24,6 +24,14 @@ const COMMANDS: &[&str] = &[
     "list_docs",
     "upload_doc",
     "delete_doc",
+    // CR-24 (reviewed): standing instructions. Ids, text or file bytes in; instruction text and
+    // thumbnails out (the user's own content, same trust as docs). No secrets, no paths.
+    "list_instructions",
+    "add_instruction_text",
+    "add_instruction_file",
+    "set_instruction_active",
+    "update_instruction",
+    "delete_instruction",
     "toggle_capture",
     "answer_now",
     "begin_pairing",

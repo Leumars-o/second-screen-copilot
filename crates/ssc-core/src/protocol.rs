@@ -104,6 +104,37 @@ pub enum Layer {
     Session,
 }
 
+/// CR-24: where a standing instruction came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionKind {
+    /// Typed by the user.
+    Text,
+    /// Text extracted from a file the user added.
+    File,
+    /// A screenshot of a window (image + window text).
+    Screen,
+}
+
+impl InstructionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::File => "file",
+            Self::Screen => "screen",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "text" => Self::Text,
+            "file" => Self::File,
+            "screen" => Self::Screen,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rating {
@@ -309,6 +340,38 @@ pub enum LogLevel {
     Error,
 }
 
+/// CR-24: one saved standing instruction, as the phone sees it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstructionItem {
+    pub id: Uuid,
+    pub kind: InstructionKind,
+    pub title: String,
+    /// The instruction text; for a screenshot, the window text.
+    pub body: String,
+    /// Applied to every answer now (until it is turned off or the session ends).
+    pub active: bool,
+    pub has_image: bool,
+    /// `data:image/jpeg;base64,…` thumbnail of a screenshot; left out when it would not fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// CR-24: the saved instructions (newest first), split into parts under the frame cap.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstructionList {
+    pub rev: u64,
+    pub part: u32,
+    pub parts: u32,
+    pub items: Vec<InstructionItem>,
+    /// Why the last instruction command failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
 /// Create (no `id`) or edit a memory item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -371,6 +434,25 @@ pub enum Command {
     MemoryDelete { id: Uuid },
     #[serde(rename = "contact.confirm")]
     ContactConfirm { suggestion_id: Uuid, accept: bool },
+    /// CR-24: send `instruction.list` now.
+    #[serde(rename = "instruction.list")]
+    InstructionList,
+    /// CR-24: save a typed instruction and turn it on.
+    #[serde(rename = "instruction.add")]
+    InstructionAdd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        text: String,
+    },
+    /// CR-24: capture the focused window as an instruction and turn it on.
+    #[serde(rename = "instruction.screen")]
+    InstructionScreen,
+    #[serde(rename = "instruction.update")]
+    InstructionUpdate { id: Uuid, title: String, body: String },
+    #[serde(rename = "instruction.set_active")]
+    InstructionSetActive { id: Uuid, active: bool },
+    #[serde(rename = "instruction.delete")]
+    InstructionDelete { id: Uuid },
 }
 
 /// Every message type. Serialises adjacently as `{"type": ..., "payload": ...}`.
@@ -403,6 +485,8 @@ pub enum Message {
     AgentStatus(AgentStatus),
     #[serde(rename = "agent.log")]
     AgentLog(AgentLog),
+    #[serde(rename = "instruction.list")]
+    InstructionList(InstructionList),
 }
 
 impl Message {
@@ -422,6 +506,7 @@ impl Message {
             Message::MemorySnapshot(_) => "memory.snapshot",
             Message::AgentStatus(_) => "agent.status",
             Message::AgentLog(_) => "agent.log",
+            Message::InstructionList(_) => "instruction.list",
         }
     }
 }
@@ -533,6 +618,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("memory.snapshot", include_str!("../../../contracts/protocol/messages/memory.snapshot.schema.json")),
     ("agent.status", include_str!("../../../contracts/protocol/messages/agent.status.schema.json")),
     ("agent.log", include_str!("../../../contracts/protocol/messages/agent.log.schema.json")),
+    ("instruction.list", include_str!("../../../contracts/protocol/messages/instruction.list.schema.json")),
 ];
 pub const ENVELOPE_SCHEMA: &str = include_str!("../../../contracts/protocol/envelope.schema.json");
 pub const QR_SCHEMA: &str = include_str!("../../../contracts/protocol/qr.schema.json");

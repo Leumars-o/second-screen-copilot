@@ -77,6 +77,21 @@
     </section>
 
     <section>
+      <h2>Instructions</h2>
+      <p class="muted">Standing instructions apply to every answer while they're on. Each one turns off when the capture session ends (or when you turn it off) and stays here until you delete it, so you can turn it back on later. <span id="instr-hotkey"></span></p>
+      <form id="instr-add" class="grid">
+        <label>Title (optional) <input name="title" maxlength="200"></label>
+        <label class="wide">Instruction <textarea name="text" rows="2" maxlength="8000" required></textarea></label>
+        <button type="submit">Add and turn on</button>
+      </form>
+      <div class="row">
+        <input type="file" id="instr-file" accept=".pdf,.docx,.md,.txt" multiple>
+        <span id="instr-status" class="muted"></span>
+      </div>
+      <ul id="instructions" class="list"></ul>
+    </section>
+
+    <section>
       <h2>API keys</h2>
       <p class="muted">Stored in the macOS Keychain. They never go to the phone or the relay. Leave empty and save to remove.</p>
       <div id="keys" class="keys"></div>

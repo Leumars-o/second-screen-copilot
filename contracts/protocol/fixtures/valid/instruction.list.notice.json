@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "type": "instruction.list",
+  "seq": 1,
+  "ts": 1763290000123,
+  "session_id": null,
+  "payload": {
+    "rev": 4,
+    "part": 0,
+    "parts": 1,
+    "items": [],
+    "notice": "Couldn't capture the screen: Screen Recording permission is off"
+  }
+}

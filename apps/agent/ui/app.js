@@ -56,7 +56,8 @@ async function refreshState() {
     ? `Speech-to-text: ${state.stt || "none"} · screen reader: ${state.screen_available ? "on" : "unavailable"}`
     : "";
   const h = state.config.hotkeys;
-  $("#hotkeys").textContent = `Hotkeys: capture ${h.capture_toggle} · answer now ${h.answer_now} · answer from screen ${h.screen_answer} · hide tray ${h.tray_toggle}`;
+  $("#hotkeys").textContent = `Hotkeys: capture ${h.capture_toggle} · answer now ${h.answer_now} · answer from screen ${h.screen_answer} · save screen as instruction ${h.screen_instruction} · hide tray ${h.tray_toggle}`;
+  $("#instr-hotkey").textContent = `${h.screen_instruction} saves the focused window as an instruction and turns it on.`;
   $("#phone-info").textContent = state.phone ? `Paired: ${state.phone} — ${state.link ?? ""}` : "No phone paired.";
   $("#lan-tls").textContent = lanTlsText(state.lan_tls);
   const dl = $("#download");
@@ -174,6 +175,110 @@ async function showProfile() {
   }
 }
 
+// ---------- CR-24: instructions ----------
+
+const KIND_LABEL = /** @type {Record<string, string>} */ ({ text: "typed", file: "file", screen: "screenshot" });
+/** Instruction being edited (the list is not re-rendered under it). */
+let editingInstruction = /** @type {string | null} */ (null);
+let lastInstructions = "";
+
+async function renderInstructions(force = false) {
+  if (!state?.running) return;
+  if (editingInstruction && !force) return;
+  const list = await invoke("list_instructions");
+  const key = JSON.stringify(list);
+  if (!force && key === lastInstructions) return;
+  lastInstructions = key;
+  const ul = $("#instructions");
+  if (!list.length) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "No instructions yet.";
+    ul.replaceChildren(li);
+    return;
+  }
+  ul.replaceChildren(...list.map((/** @type {any} */ i) => instructionRow(i)));
+}
+
+function instructionRow(/** @type {any} */ i) {
+  const li = document.createElement("li");
+  li.className = "instr";
+  if (i.thumb) {
+    const img = document.createElement("img");
+    img.src = i.thumb; // data: URL built by the agent from the stored thumbnail
+    img.alt = "Screenshot";
+    li.append(img);
+  }
+  const text = document.createElement("div");
+  text.className = "text";
+  const title = document.createElement("strong");
+  title.textContent = i.title;
+  const meta = document.createElement("span");
+  meta.className = "muted";
+  meta.textContent = `${KIND_LABEL[i.kind] ?? i.kind}${i.active ? " · on" : ""}`;
+  const preview = document.createElement("span");
+  preview.className = "preview";
+  preview.textContent = i.body;
+  text.append(title, meta, preview);
+
+  const on = document.createElement("label");
+  on.className = "check";
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = i.active;
+  box.onchange = async () => {
+    await call("set_instruction_active", { id: i.id, active: box.checked }).catch(() => {});
+    await renderInstructions(true);
+  };
+  on.append(box, " On");
+
+  const edit = document.createElement("button");
+  edit.className = "secondary";
+  edit.textContent = "Edit";
+  edit.onclick = () => {
+    editingInstruction = i.id;
+    const box = document.createElement("div");
+    box.className = "edit";
+    const t = document.createElement("input");
+    t.value = i.title;
+    t.maxLength = 200;
+    const b = document.createElement("textarea");
+    b.value = i.body;
+    b.rows = 4;
+    b.maxLength = 8000;
+    const row = document.createElement("div");
+    row.className = "row";
+    const save = document.createElement("button");
+    save.textContent = "Save";
+    save.onclick = async () => {
+      await call("update_instruction", { id: i.id, title: t.value, body: b.value }).catch(() => {});
+      editingInstruction = null;
+      await renderInstructions(true);
+    };
+    const cancel = document.createElement("button");
+    cancel.className = "secondary";
+    cancel.textContent = "Cancel";
+    cancel.onclick = async () => {
+      editingInstruction = null;
+      await renderInstructions(true);
+    };
+    row.append(save, cancel);
+    box.append(t, b, row);
+    li.replaceChildren(box);
+  };
+
+  const del = document.createElement("button");
+  del.className = "danger";
+  del.textContent = "Delete";
+  del.onclick = async () => {
+    if (!confirm(`Delete "${i.title}"?`)) return;
+    await call("delete_instruction", { id: i.id }).catch(() => {});
+    await renderInstructions(true);
+  };
+  li.append(text, on, edit, del);
+  return li;
+}
+
 async function renderAbout() {
   if (!state?.running) return;
   const a = await invoke("get_about_me");
@@ -203,6 +308,7 @@ async function refreshAll() {
   renderKeys();
   await renderChecklist();
   await renderProfiles();
+  await renderInstructions(true);
   await renderAbout();
 }
 
@@ -260,6 +366,26 @@ $("#doc-file").onchange = async (e) => {
   input.value = "";
   await showProfile();
 };
+form("#instr-add").onsubmit = async (e) => {
+  e.preventDefault();
+  const f = form("#instr-add");
+  const text = String(getField(f, "text")).trim();
+  if (!text) return;
+  await call("add_instruction_text", { title: String(getField(f, "title")).trim() || null, text });
+  f.reset();
+  await renderInstructions(true);
+};
+$("#instr-file").onchange = async (e) => {
+  const input = /** @type {HTMLInputElement} */ (e.target);
+  for (const file of Array.from(input.files ?? [])) {
+    $("#instr-status").textContent = `Reading ${file.name}…`;
+    const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+    const ok = await call("add_instruction_file", { name: file.name, bytes }).then(() => true, () => false);
+    $("#instr-status").textContent = ok ? `${file.name}: added and on` : "";
+  }
+  input.value = "";
+  await renderInstructions(true);
+};
 form("#settings").onsubmit = async (e) => {
   e.preventDefault();
   const f = form("#settings");
@@ -279,3 +405,5 @@ await refreshAll().catch(showError);
 setInterval(() => refreshState().catch(() => {}), 2000);
 setInterval(() => refreshDebug().catch(() => {}), 2000);
 setInterval(() => renderChecklist().catch(() => {}), 5000);
+// Instructions also change from the hotkey, the phone and the end of a session.
+setInterval(() => renderInstructions().catch(() => {}), 2000);

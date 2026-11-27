@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "type": "command",
+  "seq": 1,
+  "ts": 1763290000123,
+  "session_id": null,
+  "payload": {
+    "action": "instruction.update",
+    "id": "0b7c1f2e-3d4a-4b5c-8d6e-7f8091a2b3c4",
+    "title": "Answer in Spanish",
+    "body": "Spanish, formal."
+  }
+}

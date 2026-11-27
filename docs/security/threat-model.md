@@ -183,4 +183,16 @@ No audio or screenshots are ever written. `security_pipeline.rs::no_audio_or_scr
 (full session with file-backed store: only `memory.sqlite*` and timing JSONL appear, no media
 magic, no run of the captured PCM) and `only_reviewed_code_writes_files` (capture crates contain no
 file-write or image-encode API; elsewhere only 5 reviewed files write). Schema has no media
-columns (`ssc-core/tests/db_schema.rs`).
+columns (`ssc-core/tests/db_schema.rs`), with one exception:
+
+- CR-24 (lead's decision): a screenshot the user explicitly saves as a standing instruction
+  (phone "Add from PC screen", ⌥⇧I, tray item) is kept in `memory.sqlite` (`instructions.image`,
+  `instructions.thumb`, screen-kind rows only, enforced by a CHECK). It is unredacted, like the
+  screen-hotkey image. It stays until the user deletes the instruction (the row and both blobs go
+  together). The two schema tests allow exactly these two columns. Nothing captured by the
+  hotkey, the screen watch or audio is stored. While an instruction is on, its image is sent with
+  every cloud answer (at most 2 such images); in local-only mode it never leaves the PC and only
+  its window text is used.
+- The phone receives saved instruction text and thumbnails over the encrypted link, the same
+  channel as answers. The settings page shows them through `list_instructions` (reviewed in
+  `security_ipc.rs`).

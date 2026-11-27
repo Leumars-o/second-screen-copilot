@@ -156,3 +156,56 @@ describe("CR-23 health line", () => {
     expect(healthLine(true, { ...ok, health: "error", summary: "Screen Recording: missing" }, 0, 10).level).toBe("error");
   });
 });
+
+describe("CR-24 instructions", () => {
+  const I1 = "0b7c1f2e-3d4a-4b5c-8d6e-7f8091a2b3c4";
+  const I2 = "1c8d2a3f-4e5b-4c6d-9e7f-8091a2b3c4d5";
+  const item = (id: string, active: boolean, kind = "text") => ({
+    id, kind, title: `t-${id.slice(0, 4)}`, body: "b", active, has_image: kind === "screen", created_at: 1, updated_at: 1,
+  });
+  const part = (rev: number, p: number, parts: number, items: unknown[], notice?: string) =>
+    env("instruction.list", notice ? { rev, part: p, parts, items, notice } : { rev, part: p, parts, items });
+
+  it("assembles a multi-part list, and a part of another rev starts over", () => {
+    const { c } = setup();
+    c.handle(part(7, 0, 2, [item(I1, true)], "Couldn't capture the screen: denied"));
+    expect(c.getState().instructions).toBeNull(); // not complete yet
+    c.handle(part(7, 1, 2, [item(I2, false, "screen")]));
+    expect(c.getState().instructions!.map((i) => i.id)).toEqual([I1, I2]);
+    expect(c.getState().instructionNotice).toBe("Couldn't capture the screen: denied");
+
+    // An unfinished rev 8 is dropped when rev 9 starts; the shown list stays until 9 completes.
+    c.handle(part(8, 0, 2, [item(I2, true)]));
+    c.handle(part(9, 0, 1, [item(I1, false)]));
+    expect(c.getState().instructions!.map((i) => [i.id, i.active])).toEqual([[I1, false]]);
+    expect(c.getState().instructionNotice).toBeNull(); // cleared by a list without one
+    c.handle(part(9, 0, 1, []));
+    expect(c.getState().instructions).toEqual([]);
+  });
+
+  it("sends valid commands and toggles optimistically", () => {
+    const { c, sent, commands } = setup();
+    c.handle(part(1, 0, 1, [item(I1, false)]));
+    void c.listInstructions();
+    void c.addInstruction("  Answer in Spanish.  ");
+    void c.addInstruction("Be blunt.", "Tone");
+    void c.addInstruction("   "); // empty: not sent
+    void c.instructionFromScreen();
+    void c.setInstructionActive(I1, true);
+    expect(c.getState().instructions![0]!.active).toBe(true);
+    void c.updateInstruction(I1, "  ", "First line\nmore");
+    void c.deleteInstruction(I1);
+    expect(commands()).toEqual([
+      { action: "instruction.list" },
+      { action: "instruction.add", text: "Answer in Spanish." },
+      { action: "instruction.add", title: "Tone", text: "Be blunt." },
+      { action: "instruction.screen" },
+      { action: "instruction.set_active", id: I1, active: true },
+      { action: "instruction.update", id: I1, title: "First line", body: "First line\nmore" },
+      { action: "instruction.delete", id: I1 },
+    ]);
+    for (const [i, s] of sent.entries()) {
+      expect(isValidEnvelope({ v: 1, type: s.type, seq: i + 1, ts: 1, session_id: SID, payload: s.payload }), JSON.stringify(s)).toBe(true);
+    }
+  });
+});

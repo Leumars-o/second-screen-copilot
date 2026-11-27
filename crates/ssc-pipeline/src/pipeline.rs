@@ -27,6 +27,7 @@
 //! `answer.start` is sent right before the first delta (or before `answer.end` if no delta came),
 //! so its `model` is the model that actually produced the answer, after any failover (L3).
 
+use crate::instructions as instr;
 use crate::limits;
 use crate::postcall::{self, ShownAnswer};
 use ssc_context::{Budget, ContextInput, Known, KnownKind, PromptKind, assemble, retrieve_and_assemble};
@@ -34,8 +35,8 @@ use ssc_core::config::Config;
 use ssc_core::decision::Tier;
 use ssc_core::protocol::{
     AgentLog, AgentStatus, AnswerDelta, AnswerEnd, AnswerEndReason, AnswerFormat, AnswerStart, Block, CheckState,
-    Command, Cue, FeedbackItem, Intent, Layer, MemorySnapshot, Message, Mode, SessionEnd, SessionEndReason,
-    SessionStart, SessionSummary, TranscriptPartial, Trigger, Urgency,
+    Command, Cue, FeedbackItem, InstructionKind, Intent, Layer, MemorySnapshot, Message, Mode, SessionEnd,
+    SessionEndReason, SessionStart, SessionSummary, TranscriptPartial, Trigger, Urgency,
 };
 use ssc_core::timing::{Stage, Timing};
 use ssc_core::traits::{
@@ -43,12 +44,12 @@ use ssc_core::traits::{
 };
 use ssc_core::types::{Prompt, ScreenGrab, ScreenSnapshot, TranscriptSegment};
 use ssc_core::{Result, SscError};
-use ssc_memory::{AnswerRecord, SqliteMemory};
+use ssc_memory::{AnswerRecord, Instruction, NewInstruction, SqliteMemory};
 use ssc_router::grammar::{ParsedAnswer, merge_detail};
 use ssc_router::warm::REWARM_EVERY;
 use ssc_router::{AnswerRouter, RoutedDelta, Warmer};
 use ssc_trigger::{Speculation, TriggerEngine, TriggerEvent, TriggerInput, TriggerSettings, format_for};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -285,6 +286,15 @@ struct Inner {
     external_frame_sent: bool,
     /// answer_id → the grab a screen answer used (newest last, at most [`MAX_REMEMBERED_GRABS`]).
     screen_grabs: Mutex<Vec<(Uuid, Arc<ScreenGrab>)>>,
+    /// CR-24: the active standing instructions (with their images), in the order they were
+    /// turned on. Never stored: cleared when a capture session ends.
+    instructions: Mutex<Vec<Arc<Instruction>>>,
+    /// CR-24: `instruction.list` revision (starts at the PC clock so it never repeats).
+    instr_rev: AtomicU64,
+    /// CR-24: one instruction change at a time (phone commands run in parallel tasks, the
+    /// settings page and the hotkey too): a delete can't race an activation into a stale "on",
+    /// and lists go out in change order.
+    instr_ops: tokio::sync::Mutex<()>,
     /// CR-23: health facts, the agent's status builder, and a nudge to send status now.
     health: Mutex<PipelineHealth>,
     status_provider: Mutex<Option<StatusProvider>>,
@@ -344,6 +354,7 @@ impl Pipeline {
         parts.memory.set_keep_transcripts(settings.config.keep_transcripts);
         let incoming = parts.transport.take_incoming();
         let Extras { warm, tag_gate, frame_sent } = extras;
+        let rev0 = parts.clock.now_ms();
         let inner = Arc::new(Inner {
             parts,
             settings,
@@ -352,6 +363,9 @@ impl Pipeline {
             answers: Mutex::new(HashMap::new()),
             answer_seq: AtomicU64::new(0),
             screen_grabs: Mutex::new(Vec::new()),
+            instructions: Mutex::new(Vec::new()),
+            instr_rev: AtomicU64::new(rev0),
+            instr_ops: tokio::sync::Mutex::new(()),
             health: Mutex::new(PipelineHealth::default()),
             status_provider: Mutex::new(None),
             status_now: tokio::sync::Notify::new(),
@@ -569,6 +583,7 @@ impl Pipeline {
         };
         let _ = (&session.profiles, &session.engine);
         send(inner, Some(session.id), Message::SessionEnd(SessionEnd { session_id: session.id, reason })).await;
+        end_instructions(inner).await;
 
         let parsed = match post_call(inner, &session.profile, &transcript, &shown).await {
             Ok(p) => p,
@@ -605,6 +620,90 @@ impl Pipeline {
         *inner.live.lock().unwrap() = Live::default();
         let end = SessionEnd { session_id: session.id, reason: SessionEndReason::Error };
         send(inner, Some(session.id), Message::SessionEnd(end)).await;
+        end_instructions(inner).await;
+    }
+
+    /// CR-24: every saved instruction, newest first, and whether it is on now.
+    pub async fn instructions(&self) -> Result<Vec<(Instruction, bool)>> {
+        let mem = self.inner.parts.memory.clone();
+        let saved = blocking(move || mem.instructions()).await?;
+        let active = active_instruction_ids(&self.inner);
+        Ok(saved
+            .into_iter()
+            .map(|i| {
+                let on = active.contains(&i.id);
+                (i, on)
+            })
+            .collect())
+    }
+
+    /// CR-24: save a typed instruction and turn it on for this session.
+    pub async fn add_instruction_text(&self, title: Option<String>, text: String) -> Result<Instruction> {
+        let _one_at_a_time = self.inner.instr_ops.lock().await;
+        let n = NewInstruction {
+            kind: InstructionKind::Text,
+            title: title.unwrap_or_default(),
+            body: text,
+            image: None,
+            thumb: None,
+        };
+        let mem = self.inner.parts.memory.clone();
+        let r = save_and_activate(&self.inner, blocking(move || mem.add_instruction(n)).await).await;
+        instructions_changed(&self.inner, &r).await;
+        r
+    }
+
+    /// CR-24: save a file's text (pdf, docx, md, txt) as an instruction and turn it on.
+    pub async fn add_instruction_file(&self, name: String, bytes: Vec<u8>) -> Result<Instruction> {
+        let _one_at_a_time = self.inner.instr_ops.lock().await;
+        let mem = self.inner.parts.memory.clone();
+        let r = save_and_activate(&self.inner, blocking(move || mem.add_instruction_file(&name, &bytes)).await).await;
+        instructions_changed(&self.inner, &r).await;
+        r
+    }
+
+    /// CR-24: capture the focused window (with an image unless local-only), save it as an
+    /// instruction and turn it on. One step: no review.
+    pub async fn add_instruction_from_screen(&self) -> Result<Instruction> {
+        let _one_at_a_time = self.inner.instr_ops.lock().await;
+        let r = instruction_from_screen(&self.inner).await;
+        instructions_changed(&self.inner, &r).await;
+        r
+    }
+
+    /// CR-24: turn an instruction on (until it is turned off or the capture session ends) or off.
+    pub async fn set_instruction_active(&self, id: Uuid, active: bool) -> Result<()> {
+        let _one_at_a_time = self.inner.instr_ops.lock().await;
+        let r = set_active(&self.inner, id, active).await;
+        instructions_changed(&self.inner, &r).await;
+        r
+    }
+
+    /// CR-24: edit an instruction's title and text (an active one is updated in place).
+    pub async fn update_instruction(&self, id: Uuid, title: String, body: String) -> Result<Instruction> {
+        let _one_at_a_time = self.inner.instr_ops.lock().await;
+        let mem = self.inner.parts.memory.clone();
+        let r = blocking(move || mem.update_instruction(id, &title, &body)).await;
+        if r.is_ok() {
+            refresh_active(&self.inner, id).await;
+        }
+        instructions_changed(&self.inner, &r).await;
+        r
+    }
+
+    /// CR-24: delete an instruction (and its screenshot); it stops applying at once.
+    pub async fn delete_instruction(&self, id: Uuid) -> Result<()> {
+        let _one_at_a_time = self.inner.instr_ops.lock().await;
+        self.inner.instructions.lock().unwrap().retain(|i| i.id != id);
+        let mem = self.inner.parts.memory.clone();
+        let r = blocking(move || mem.delete_instruction(id)).await;
+        instructions_changed(&self.inner, &r).await;
+        r
+    }
+
+    /// CR-24: send the instruction list to the phone (`instruction.list`).
+    pub async fn push_instructions(&self) {
+        push_instruction_list(&self.inner, None).await;
     }
 
     /// Send the current memory items to the phone (`memory.snapshot`).
@@ -1023,6 +1122,9 @@ async fn run_answer(inner: Arc<Inner>, job: Job, cancel: CancellationToken, gate
     };
     let mode = inner.settings.config.mode;
     let budget = if mode == Mode::Local { Budget::local() } else { Budget::cloud() };
+    // CR-24: the active standing instructions; their screenshots go first among the images.
+    let active_instructions = inner.instructions.lock().unwrap().clone();
+    let (instruction_texts, instruction_images) = instr::prompt_view(&active_instructions, mode != Mode::Local);
 
     // 4. Context.
     let mem = inner.parts.memory.clone();
@@ -1039,6 +1141,7 @@ async fn run_answer(inner: Arc<Inner>, job: Job, cancel: CancellationToken, gate
             (None, Some(prev)) => prev.clone(),
             (None, None) => String::new(),
         },
+        instructions: instruction_texts,
         ..Default::default()
     };
     let assembled = blocking(move || {
@@ -1067,10 +1170,12 @@ async fn run_answer(inner: Arc<Inner>, job: Job, cancel: CancellationToken, gate
     stamps.record(&inner, id, Stage::ContextReady);
 
     let mut prompt: Prompt = assembled.prompt;
+    prompt.images = instruction_images.clone();
     if let Some(img) = job.screen.as_ref().and_then(|g| g.image.clone())
         && mode != Mode::Local
     {
-        prompt.images = vec![img];
+        // The screen being answered is always the last image (screen.v5).
+        prompt.images.push(img);
     }
     if let Some(note) = job.note {
         prompt.dynamic.push_str(note);
@@ -1090,7 +1195,10 @@ async fn run_answer(inner: Arc<Inner>, job: Job, cancel: CancellationToken, gate
     let detail = move |cues: &[String]| {
         let mut i = detail_input;
         i.answer = numbered_cues(cues);
-        assemble(PromptKind::Expand, &i, &budget).prompt
+        let mut p = assemble(PromptKind::Expand, &i, &budget).prompt;
+        // The detail prompt names the same instruction screenshots, so it carries them too.
+        p.images = instruction_images;
+        p
     };
     let (dtx, mut drx) = mpsc::channel::<RoutedDelta>(64);
     let (mtx, mrx) = watch::channel::<Option<String>>(None);
@@ -1630,6 +1738,30 @@ async fn handle_command(inner: Arc<Inner>, c: Command) {
             snapshot(&inner, None).await;
             None
         }
+        Command::InstructionList => {
+            push_instruction_list(&inner, None).await;
+            None
+        }
+        Command::InstructionAdd { title, text } => {
+            let _ = Pipeline { inner: inner.clone() }.add_instruction_text(title, text).await;
+            None
+        }
+        Command::InstructionScreen => {
+            let _ = Pipeline { inner: inner.clone() }.add_instruction_from_screen().await;
+            None
+        }
+        Command::InstructionUpdate { id, title, body } => {
+            let _ = Pipeline { inner: inner.clone() }.update_instruction(id, title, body).await;
+            None
+        }
+        Command::InstructionSetActive { id, active } => {
+            let _ = Pipeline { inner: inner.clone() }.set_instruction_active(id, active).await;
+            None
+        }
+        Command::InstructionDelete { id } => {
+            let _ = Pipeline { inner: inner.clone() }.delete_instruction(id).await;
+            None
+        }
         Command::ContactConfirm { suggestion_id, accept } => {
             if let Err(e) = blocking(move || mem.confirm_contact(suggestion_id, accept)).await {
                 log(format!("contact.confirm: {e}"));
@@ -1652,6 +1784,135 @@ async fn snapshot(inner: &Arc<Inner>, layer: Option<Layer>) {
             send(inner, sid, Message::MemorySnapshot(MemorySnapshot { items: limits::memory_items(items) })).await;
         }
         Err(e) => log(format!("memory.list: {e}")),
+    }
+}
+
+// ---------- CR-24: standing instructions ----------
+
+fn active_instruction_ids(inner: &Inner) -> HashSet<Uuid> {
+    inner.instructions.lock().unwrap().iter().map(|i| i.id).collect()
+}
+
+/// Turns `id` on (loaded with its image, appended in activation order) or off.
+async fn set_active(inner: &Arc<Inner>, id: Uuid, active: bool) -> Result<()> {
+    if !active {
+        inner.instructions.lock().unwrap().retain(|i| i.id != id);
+        return Ok(());
+    }
+    if active_instruction_ids(inner).contains(&id) {
+        return Ok(());
+    }
+    let mem = inner.parts.memory.clone();
+    let full = blocking(move || mem.instruction(id)).await?.ok_or(SscError::NotFound)?;
+    let mut act = inner.instructions.lock().unwrap();
+    if !act.iter().any(|i| i.id == id) {
+        act.push(Arc::new(full));
+    }
+    Ok(())
+}
+
+/// A just-saved instruction is turned on at once.
+async fn save_and_activate(inner: &Arc<Inner>, saved: Result<Instruction>) -> Result<Instruction> {
+    let i = saved?;
+    set_active(inner, i.id, true).await?;
+    log(format!(
+        "instruction saved and on ({}, {} chars{})",
+        i.kind.as_str(),
+        i.body.chars().count(),
+        if i.has_image { ", with screenshot" } else { "" }
+    ));
+    Ok(i)
+}
+
+/// After an edit, an active instruction is reloaded in place (same position).
+async fn refresh_active(inner: &Arc<Inner>, id: Uuid) {
+    if !active_instruction_ids(inner).contains(&id) {
+        return;
+    }
+    let mem = inner.parts.memory.clone();
+    if let Ok(Some(full)) = blocking(move || mem.instruction(id)).await {
+        let mut act = inner.instructions.lock().unwrap();
+        if let Some(slot) = act.iter_mut().find(|i| i.id == id) {
+            *slot = Arc::new(full);
+        }
+    }
+}
+
+async fn instruction_from_screen(inner: &Arc<Inner>) -> Result<Instruction> {
+    let screen =
+        inner.parts.screen.clone().ok_or_else(|| SscError::Unavailable("no screen reader on this platform".into()))?;
+    // Local-only: text (with OCR) only, as for screen answers. The image stays on the PC either way.
+    let image = inner.settings.config.mode != Mode::Local;
+    let grab = blocking(move || screen.grab(image))
+        .await
+        .map_err(|e| SscError::Unavailable(format!("Couldn't capture the screen: {}", error_text(&e))))?;
+    if image && grab.image.is_none() {
+        let why = grab.image_error.clone().unwrap_or_else(|| "no image".into());
+        return Err(SscError::Unavailable(format!("Couldn't capture the screen: {why}")));
+    }
+    let n = NewInstruction {
+        kind: InstructionKind::Screen,
+        title: grab.label(),
+        body: grab.text.clone(),
+        image: grab.image.clone(),
+        thumb: grab.thumb.clone(),
+    };
+    let mem = inner.parts.memory.clone();
+    save_and_activate(inner, blocking(move || mem.add_instruction(n)).await).await
+}
+
+/// An error's message without the variant prefix ("unavailable: …").
+fn error_text(e: &SscError) -> String {
+    match e {
+        SscError::Invalid(m) | SscError::Unavailable(m) => m.clone(),
+        SscError::NotFound => "That instruction no longer exists.".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Phone-facing text for a failed instruction command (sentence case).
+fn instruction_notice(e: &SscError) -> String {
+    let s = error_text(e);
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => s,
+    }
+}
+
+/// After every instruction change: log a failure and send the list (with the reason).
+async fn instructions_changed<T>(inner: &Arc<Inner>, r: &Result<T>) {
+    let notice = r.as_ref().err().map(|e| {
+        log(format!("instruction command failed: {e}"));
+        instruction_notice(e)
+    });
+    push_instruction_list(inner, notice).await;
+}
+
+async fn push_instruction_list(inner: &Arc<Inner>, notice: Option<String>) {
+    let mem = inner.parts.memory.clone();
+    let saved = match blocking(move || mem.instructions()).await {
+        Ok(v) => v,
+        Err(e) => return log(format!("instruction.list: {e}")),
+    };
+    let active = active_instruction_ids(inner);
+    let items = saved.iter().map(|i| instr::wire_item(i, &active)).collect();
+    let rev = inner.instr_rev.fetch_add(1, Ordering::Relaxed) + 1;
+    let sid = inner.live.lock().unwrap().session_id;
+    for part in instr::pack(rev, items, notice, instr::PART_BUDGET) {
+        if !send(inner, sid, Message::InstructionList(part)).await {
+            break;
+        }
+    }
+}
+
+/// The capture session ended: every instruction turns off (they stay saved).
+async fn end_instructions(inner: &Arc<Inner>) {
+    let _one_at_a_time = inner.instr_ops.lock().await;
+    let n = std::mem::take(&mut *inner.instructions.lock().unwrap()).len();
+    if n > 0 {
+        log(format!("session ended: {n} standing instruction(s) turned off"));
+        push_instruction_list(inner, None).await;
     }
 }
 

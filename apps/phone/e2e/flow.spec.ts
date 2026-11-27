@@ -96,7 +96,8 @@ test("pair -> stream -> expand -> pin -> summary", async ({ request }) => {
     // Every answer command carries the active session id (agent.sync is session-independent:
     // it goes out on connect, before any session).
     const sessionId = (await (await request.get("/__mock/state")).json()).sessionId;
-    const answerCommands = (await mock.received(request)).filter((e) => e.type === "command" && e.payload.action !== "agent.sync");
+    // Connect-time syncs (agent.sync, CR-24 instruction.list) go out before any session.
+    const answerCommands = (await mock.received(request)).filter((e) => e.type === "command" && !["agent.sync", "instruction.list"].includes(e.payload.action ?? ""));
     expect(answerCommands.length).toBeGreaterThan(0);
     expect(answerCommands.every((e) => e.session_id === sessionId)).toBe(true);
 
@@ -291,6 +292,67 @@ test("CR-21: 'Read PC screen' sends the screen command and waits for the answer"
   await expect(page.getByTestId("answer-current").getByTestId("stream-cue")).toHaveText("Nairobi.\n");
   await expect(btn).toHaveText("Read PC screen");
   await expect(btn).toBeEnabled();
+});
+
+test("CR-24: instructions: add typed and from PC screen, on/off, edit, delete, off at session end", async ({ request }) => {
+  await page.getByTestId("tab-instructions").click();
+  await expect(page.getByTestId("instructions-screen")).toBeVisible();
+  await expect.poll(async () => (await mock.commands(request)).some((c) => c.action === "instruction.list")).toBe(true);
+
+  await test.step("typed: one step, on at once", async () => {
+    await page.getByTestId("instruction-new").click();
+    await page.getByTestId("instruction-body").fill("Answer in Spanish.");
+    await page.getByTestId("instruction-save").click();
+    await expect(page.getByTestId("instruction-item")).toHaveCount(1);
+    await expect(page.getByTestId("instruction-item").first()).toContainText("Answer in Spanish.");
+    await expect(page.getByTestId("instruction-toggle").first()).toHaveText("On");
+    await expect(page.getByTestId("tab-instructions")).toHaveText("Instructions 1");
+  });
+
+  await test.step("from PC screen: a failed capture says why, then a good one lands with its thumbnail", async () => {
+    await mock.post(request, "instructions/fail-screen");
+    await page.getByTestId("instruction-from-screen").click();
+    await expect(page.getByTestId("instruction-notice")).toHaveText("Couldn't capture the screen: Screen Recording permission is off");
+    await expect(page.getByTestId("instruction-from-screen")).toBeEnabled();
+    await page.getByTestId("instruction-from-screen").click();
+    // Two items now arrive as two parts of one list.
+    await expect(page.getByTestId("instruction-item")).toHaveCount(2);
+    await expect(page.getByTestId("instruction-notice")).toHaveCount(0);
+    const shot = page.getByTestId("instruction-item").first();
+    await expect(shot).toContainText("Screenshot");
+    await expect(shot).toContainText("Notion — Interview prep");
+    await expect(shot.locator("img.instr-thumb")).toHaveAttribute("src", /^data:image\/jpeg;base64,/);
+    await expect(page.getByTestId("tab-instructions")).toHaveText("Instructions 2");
+  });
+
+  await test.step("off, edit, and the Live screen says what is on", async () => {
+    await page.getByTestId("instruction-toggle").first().click();
+    await expect(page.getByTestId("instruction-toggle").first()).toHaveText("Off");
+    await expect.poll(async () => (await request.get("/__mock/instructions")).json().then((l) => l[0].active)).toBe(false);
+    await page.getByTestId("instruction-item").nth(1).getByRole("button", { name: /^Edit / }).click();
+    await page.getByTestId("instruction-body").fill("Answer in French.");
+    await page.getByTestId("instruction-save").click();
+    await expect(page.getByTestId("instruction-item").nth(1)).toContainText("Answer in French.");
+    await page.getByTestId("tab-live").click();
+    await expect(page.getByTestId("instructions-on-live")).toHaveText("1 instruction on");
+  });
+
+  await test.step("the session's end turns everything off; the items stay", async () => {
+    await mock.post(request, "session/start");
+    await mock.post(request, "session/end");
+    await expect(page.getByTestId("instructions-on-live")).toHaveCount(0);
+    await page.getByTestId("tab-instructions").click();
+    await expect(page.getByTestId("instruction-item")).toHaveCount(2);
+    await expect(page.getByTestId("instructions-on")).toHaveText("None on.");
+  });
+
+  await test.step("delete needs a confirm tap", async () => {
+    await page.getByTestId("instruction-delete").first().click();
+    await expect(page.getByTestId("instruction-delete").first()).toHaveText("Confirm");
+    await page.getByTestId("instruction-delete").first().click();
+    await expect(page.getByTestId("instruction-item")).toHaveCount(1);
+  });
+  await page.getByTestId("tab-live").click();
 });
 
 test("CR-23: health line on the main screen, PC errors surface, Logs tab shows checks and lines", async ({ request }) => {

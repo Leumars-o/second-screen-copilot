@@ -411,7 +411,7 @@ fn transcripts_only_stored_when_kept() {
 }
 
 #[test]
-fn schema_has_no_audio_or_image_columns() {
+fn schema_has_no_audio_or_image_columns_except_saved_instruction_screenshots() {
     let fs = FileStore::new();
     let c = rusqlite::Connection::open(&fs.path).unwrap();
     let mut st = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap();
@@ -422,6 +422,10 @@ fn schema_has_no_audio_or_image_columns() {
         let rows: Vec<(String, String)> =
             cols.query_map([], |r| Ok((r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
         for (name, ty) in rows {
+            // CR-24: the screenshots the user saved as standing instructions (and their thumbnails).
+            if t == "instructions" && (name == "image" || name == "thumb") {
+                continue;
+            }
             for bad in ["audio", "image", "screenshot", "wav", "png", "jpg", "pcm"] {
                 assert!(!name.to_lowercase().contains(bad), "{t}.{name} looks like raw media");
             }

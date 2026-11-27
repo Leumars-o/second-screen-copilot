@@ -19,7 +19,8 @@ export interface Envelope {
     | "session.summary"
     | "memory.snapshot"
     | "agent.status"
-    | "agent.log";
+    | "agent.log"
+    | "instruction.list";
   seq: number;
   /**
    * Sender clock, unix ms.
@@ -201,6 +202,32 @@ export type Command =
       id: string;
     }
   | {
+      action: "instruction.list";
+    }
+  | {
+      action: "instruction.add";
+      title?: string;
+      text: string;
+    }
+  | {
+      action: "instruction.screen";
+    }
+  | {
+      action: "instruction.update";
+      id: string;
+      title: string;
+      body: string;
+    }
+  | {
+      action: "instruction.set_active";
+      id: string;
+      active: boolean;
+    }
+  | {
+      action: "instruction.delete";
+      id: string;
+    }
+  | {
       action: "contact.confirm";
       suggestion_id: string;
       accept: boolean;
@@ -212,6 +239,40 @@ export type Command =
  */
 export interface Heartbeat {
   echo?: number;
+}
+
+// ---- instruction.list ----
+/**
+ * PC -> phone (CR-24): the saved standing instructions, newest first, in reply to command instruction.list and after every instruction change. Sent in one or more parts so each frame stays under the 64 KB cap; the phone replaces its list once it holds parts 0..parts-1 of the same rev (a part of another rev discards an unfinished list). active = applied to every answer now; it ends with the capture session.
+ */
+export interface InstructionList {
+  rev: number;
+  part: number;
+  parts: number;
+  /**
+   * @maxItems 200
+   */
+  items: {
+    id: string;
+    kind: "text" | "file" | "screen";
+    title: string;
+    /**
+     * The instruction text; for a screenshot, the window text.
+     */
+    body: string;
+    active: boolean;
+    has_image: boolean;
+    /**
+     * Screenshot thumbnail; left out when it would not fit the frame.
+     */
+    thumb?: string;
+    created_at: number;
+    updated_at: number;
+  }[];
+  /**
+   * Why the last instruction command failed (e.g. the screen could not be captured). Only on the reply to that command.
+   */
+  notice?: string;
 }
 
 // ---- memory.snapshot ----
@@ -307,6 +368,7 @@ export interface PayloadMap {
   "answer.start": AnswerStart;
   "command": Command;
   "heartbeat": Heartbeat;
+  "instruction.list": InstructionList;
   "memory.snapshot": MemorySnapshot;
   "pair.hello": PairHello;
   "session.end": SessionEnd;

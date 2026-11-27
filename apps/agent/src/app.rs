@@ -309,6 +309,78 @@ async fn delete_doc(st: State<'_, AppState>, id: String) -> Res<()> {
     memory(&st).await?.delete_doc(id).map_err(err)
 }
 
+// ---------- CR-24: standing instructions ----------
+
+async fn pipeline(st: &AppState) -> Res<ssc_pipeline::Pipeline> {
+    st.system.get().map(|s| s.pipeline.clone()).ok_or_else(|| "agent not running".into())
+}
+
+#[derive(Serialize)]
+struct InstructionView {
+    id: String,
+    kind: &'static str,
+    title: String,
+    body: String,
+    active: bool,
+    has_image: bool,
+    /// `data:image/jpeg;base64,…`
+    thumb: Option<String>,
+    created_at: u64,
+}
+
+fn instruction_view(i: ssc_memory::Instruction, active: bool) -> InstructionView {
+    use base64::Engine;
+    InstructionView {
+        id: i.id.to_string(),
+        kind: i.kind.as_str(),
+        thumb: i
+            .thumb
+            .as_ref()
+            .map(|t| format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(t))),
+        title: i.title,
+        body: i.body,
+        active,
+        has_image: i.has_image,
+        created_at: i.created_at,
+    }
+}
+
+fn parse_id(id: &str) -> Res<uuid::Uuid> {
+    uuid::Uuid::parse_str(id).map_err(err)
+}
+
+#[tauri::command]
+async fn list_instructions(st: State<'_, AppState>) -> Res<Vec<InstructionView>> {
+    let list = pipeline(&st).await?.instructions().await.map_err(err)?;
+    Ok(list.into_iter().map(|(i, on)| instruction_view(i, on)).collect())
+}
+
+#[tauri::command]
+async fn add_instruction_text(st: State<'_, AppState>, title: Option<String>, text: String) -> Res<()> {
+    let title = title.filter(|t| !t.trim().is_empty());
+    pipeline(&st).await?.add_instruction_text(title, text).await.map(|_| ()).map_err(err)
+}
+
+#[tauri::command]
+async fn add_instruction_file(st: State<'_, AppState>, name: String, bytes: Vec<u8>) -> Res<()> {
+    pipeline(&st).await?.add_instruction_file(name, bytes).await.map(|_| ()).map_err(err)
+}
+
+#[tauri::command]
+async fn set_instruction_active(st: State<'_, AppState>, id: String, active: bool) -> Res<()> {
+    pipeline(&st).await?.set_instruction_active(parse_id(&id)?, active).await.map_err(err)
+}
+
+#[tauri::command]
+async fn update_instruction(st: State<'_, AppState>, id: String, title: String, body: String) -> Res<()> {
+    pipeline(&st).await?.update_instruction(parse_id(&id)?, title, body).await.map(|_| ()).map_err(err)
+}
+
+#[tauri::command]
+async fn delete_instruction(st: State<'_, AppState>, id: String) -> Res<()> {
+    pipeline(&st).await?.delete_instruction(parse_id(&id)?).await.map_err(err)
+}
+
 async fn toggle_capture_inner(app: &AppHandle, profile: Option<String>) -> Res<bool> {
     let st = app.state::<AppState>();
     let s = st.system.get().ok_or("agent not running")?;
@@ -422,6 +494,13 @@ fn on_hotkey(app: &AppHandle, action: Hotkey) {
                     s.pipeline.answer_from_screen();
                 }
             }
+            Hotkey::Instruction => {
+                let st = app.state::<AppState>();
+                if let Some(s) = st.system.get() {
+                    // Failures are logged and shown on the phone by the pipeline.
+                    let _ = s.pipeline.add_instruction_from_screen().await;
+                }
+            }
             Hotkey::Tray => toggle_tray(&app),
         }
     });
@@ -433,6 +512,8 @@ enum Hotkey {
     Answer,
     /// CR-20: grab the focused window and answer what is on it.
     Screen,
+    /// CR-24: save the focused window as a standing instruction and turn it on.
+    Instruction,
     Tray,
 }
 
@@ -442,6 +523,7 @@ fn register_hotkeys(app: &AppHandle, cfg: &Config) -> Vec<(Shortcut, Hotkey)> {
         (&cfg.hotkeys.capture_toggle, Hotkey::Capture),
         (&cfg.hotkeys.answer_now, Hotkey::Answer),
         (&cfg.hotkeys.screen_answer, Hotkey::Screen),
+        (&cfg.hotkeys.screen_instruction, Hotkey::Instruction),
         (&cfg.hotkeys.tray_toggle, Hotkey::Tray),
     ] {
         match spec.parse::<Shortcut>() {
@@ -502,6 +584,12 @@ pub fn run() {
             list_docs,
             upload_doc,
             delete_doc,
+            list_instructions,
+            add_instruction_text,
+            add_instruction_file,
+            set_instruction_active,
+            update_instruction,
+            delete_instruction,
             toggle_capture,
             answer_now,
             begin_pairing,
@@ -517,15 +605,17 @@ pub fn run() {
             let capture = MenuItem::with_id(app, "capture", "Start capture", true, None::<&str>)?;
             let answer = MenuItem::with_id(app, "answer", "Answer now", true, None::<&str>)?;
             let screen = MenuItem::with_id(app, "screen", "Answer from screen", true, None::<&str>)?;
+            let instruction = MenuItem::with_id(app, "instruction", "Save screen as instruction", true, None::<&str>)?;
             let open = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&capture, &answer, &screen, &open, &quit])?;
+            let menu = Menu::with_items(app, &[&capture, &answer, &screen, &instruction, &open, &quit])?;
             app.manage(CaptureItem(capture));
             let mut tray = TrayIconBuilder::with_id(TRAY_ID).tooltip("Copilot: idle").menu(&menu).on_menu_event(
                 |app, ev| match ev.id.as_ref() {
                     "capture" => on_hotkey(app, Hotkey::Capture),
                     "answer" => on_hotkey(app, Hotkey::Answer),
                     "screen" => on_hotkey(app, Hotkey::Screen),
+                    "instruction" => on_hotkey(app, Hotkey::Instruction),
                     "settings" => show_settings(app),
                     "quit" => {
                         let app = app.clone();
@@ -576,7 +666,7 @@ mod tests {
     #[test]
     fn default_hotkeys_parse() {
         let h = Config::default().hotkeys;
-        for spec in [&h.capture_toggle, &h.answer_now, &h.screen_answer, &h.tray_toggle] {
+        for spec in [&h.capture_toggle, &h.answer_now, &h.screen_answer, &h.screen_instruction, &h.tray_toggle] {
             assert!(spec.parse::<Shortcut>().is_ok(), "{spec}");
         }
     }

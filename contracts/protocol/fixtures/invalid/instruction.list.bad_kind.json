@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "type": "instruction.list",
+  "seq": 1,
+  "ts": 1763290000123,
+  "session_id": null,
+  "payload": {
+    "rev": 1,
+    "part": 0,
+    "parts": 1,
+    "items": [
+      {
+        "id": "0b7c1f2e-3d4a-4b5c-8d6e-7f8091a2b3c4",
+        "kind": "photo",
+        "title": "x",
+        "body": "",
+        "active": true,
+        "has_image": false,
+        "created_at": 1,
+        "updated_at": 1
+      }
+    ]
+  }
+}

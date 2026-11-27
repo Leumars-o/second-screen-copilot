@@ -1,10 +1,20 @@
-//! The SQLite migration applies cleanly and never stores raw audio or images (spec: Memory rules).
+//! The SQLite migrations apply cleanly and never store raw audio or images (spec: Memory rules),
+//! except the two CR-24 columns holding the screenshots the user saved as instructions.
+//! 0002 (sqlite-vec) is skipped here: it needs the extension; ssc-memory tests apply it.
 
 use std::path::Path;
 
-fn migration() -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/db/0001_init.sql")).unwrap()
+fn read(name: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/db").join(name)).unwrap()
 }
+
+/// 0001 + 0003.
+fn migration() -> String {
+    format!("{}\n{}", read("0001_init.sql"), read("0003_instructions.sql"))
+}
+
+/// CR-24: the only columns allowed to hold image bytes.
+const IMAGE_COLUMNS: [(&str, &str); 2] = [("instructions", "image"), ("instructions", "thumb")];
 
 #[test]
 fn migration_applies_and_has_expected_tables() {
@@ -22,6 +32,7 @@ fn migration_applies_and_has_expected_tables() {
             "chunks",
             "contacts",
             "docs",
+            "instructions",
             "pending_contact_suggestions",
             "profiles",
             "schema_version",
@@ -43,12 +54,38 @@ fn no_audio_or_image_columns() {
         let rows: Vec<(String, String)> =
             cols.query_map([], |r| Ok((r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
         for (name, ty) in rows {
+            if IMAGE_COLUMNS.contains(&(t.as_str(), name.as_str())) {
+                continue;
+            }
             assert_ne!(ty.to_uppercase(), "BLOB", "{t}.{name} is a BLOB");
             for bad in ["audio", "image", "screenshot", "wav", "png", "pcm"] {
                 assert!(!name.to_lowercase().contains(bad), "{t}.{name} looks like raw media");
             }
         }
     }
+}
+
+#[test]
+fn image_columns_hold_only_screen_instructions() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(&migration()).unwrap();
+    let v: i64 = db.query_row("SELECT version FROM schema_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, 3);
+    db.execute(
+        "INSERT INTO instructions (id, kind, title, mime, image, created_at, updated_at) VALUES ('a', 'screen', 't', 'image/jpeg', x'ffd8', 1, 1)",
+        [],
+    )
+    .unwrap();
+    let text_with_image = db.execute(
+        "INSERT INTO instructions (id, kind, title, image, created_at, updated_at) VALUES ('b', 'text', 't', x'ffd8', 1, 1)",
+        [],
+    );
+    assert!(text_with_image.is_err(), "only screen instructions may carry an image");
+    let bad_kind = db.execute(
+        "INSERT INTO instructions (id, kind, title, created_at, updated_at) VALUES ('c', 'audio', 't', 1, 1)",
+        [],
+    );
+    assert!(bad_kind.is_err());
 }
 
 #[test]
