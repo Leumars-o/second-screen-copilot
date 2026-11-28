@@ -525,3 +525,40 @@ async fn trace_records_a_mid_stream_error() {
     assert_eq!(o, vec![AttemptOutcome::Answered, AttemptOutcome::FailedMidStream]);
     assert_eq!(trace.summary(), "answered by groq; groq: unavailable: reset mid-answer");
 }
+
+/// Screen captures (prompts with an image) wait longer for the first token before failing over.
+#[tokio::test(start_paused = true)]
+async fn image_prompts_use_the_image_deadline() {
+    let mk = || {
+        let groq = Arc::new(MockAnswer::cue_answer("groq", true).with_first_token_delay(Duration::from_millis(1500)));
+        let gem = Arc::new(MockAnswer::cue_answer("gemini", true));
+        AnswerRouter::new(
+            Mode::Cloud,
+            None,
+            vec![Route::new(groq).first_token_ms(1000).image_first_token_ms(2000), Route::new(gem)],
+            None,
+        )
+        .unwrap()
+    };
+    // Text: 1500 ms is past the 1000 ms deadline.
+    let trace = Trace::default();
+    traced(&mk(), Tier::Fast, &trace).await.unwrap();
+    assert_eq!(trace.summary(), "groq: no token in 1000 ms; answered by gemini");
+
+    // Image: the 2000 ms deadline lets Groq answer.
+    let r = mk();
+    let mut p = prompt();
+    p.images = vec![ssc_core::types::PromptImage { mime: "image/jpeg".into(), data: vec![0xff, 0xd8] }];
+    let (tx, mut rx) = mpsc::channel(256);
+    let stats = r.stream(&p, tx, &Cancel::new()).await.unwrap();
+    while rx.try_recv().is_ok() {}
+    assert_eq!(stats.model, "groq");
+
+    // No image deadline set: images use the text deadline.
+    let groq = Arc::new(MockAnswer::cue_answer("groq", true).with_first_token_delay(Duration::from_millis(1500)));
+    let gem = Arc::new(MockAnswer::cue_answer("gemini", true));
+    let r = AnswerRouter::new(Mode::Cloud, None, vec![Route::new(groq).first_token_ms(1000), Route::new(gem)], None)
+        .unwrap();
+    let (tx, _rx) = mpsc::channel(256);
+    assert_eq!(r.stream(&p, tx, &Cancel::new()).await.unwrap().model, "gemini");
+}

@@ -37,17 +37,29 @@ pub struct Route {
     pub model: Arc<dyn AnswerModel>,
     /// Fail over when no token arrives within this many ms of the request.
     pub first_token_ms: Option<u64>,
+    /// The same deadline for a prompt that carries images (a screen capture): vision requests
+    /// start slower, and failing over to the next route costs more than waiting a little.
+    /// `None` uses `first_token_ms`.
+    pub image_first_token_ms: Option<u64>,
     /// Requests are reserved against this budget before the call.
     pub budget: Option<Arc<BudgetTracker>>,
 }
 
 impl Route {
     pub fn new(model: Arc<dyn AnswerModel>) -> Self {
-        Self { model, first_token_ms: None, budget: None }
+        Self { model, first_token_ms: None, image_first_token_ms: None, budget: None }
     }
     pub fn first_token_ms(mut self, ms: u64) -> Self {
         self.first_token_ms = Some(ms);
         self
+    }
+    pub fn image_first_token_ms(mut self, ms: u64) -> Self {
+        self.image_first_token_ms = Some(ms);
+        self
+    }
+    /// The first-token deadline for `prompt`.
+    pub fn deadline_ms(&self, prompt: &Prompt) -> Option<u64> {
+        if prompt.images.is_empty() { self.first_token_ms } else { self.image_first_token_ms.or(self.first_token_ms) }
     }
     pub fn budget(mut self, b: Arc<BudgetTracker>) -> Self {
         self.budget = Some(b);
@@ -230,6 +242,11 @@ impl AnswerRouter {
     /// Every model this router can call (fast chain, then strong).
     pub fn models(&self) -> Vec<Arc<dyn AnswerModel>> {
         self.fast.iter().chain(self.strong.iter()).map(|r| r.model.clone()).collect()
+    }
+
+    /// The fast-chain routes, in order.
+    pub fn fast_routes(&self) -> &[Route] {
+        &self.fast
     }
 
     pub fn has_strong(&self) -> bool {
@@ -453,8 +470,9 @@ impl AnswerRouter {
                 h.abort();
             };
 
+            let deadline_ms = route.deadline_ms(prompt);
             let deadline = async {
-                match route.first_token_ms {
+                match deadline_ms {
                     Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
                     None => std::future::pending().await,
                 }
@@ -472,7 +490,7 @@ impl AnswerRouter {
                 _ = &mut deadline => {
                     abort(&handle);
                     rec.note(|ph| Attempt::new(ph, &id, AttemptOutcome::NoFirstToken, elapsed()));
-                    last_err = Some(SscError::Timeout(route.first_token_ms.unwrap_or_default()));
+                    last_err = Some(SscError::Timeout(deadline_ms.unwrap_or_default()));
                     continue;
                 }
             };

@@ -67,6 +67,12 @@ pub struct LocalModels {
 
 /// Gemini (paid tier) fails over to the local model when no token arrives in this long (M3).
 pub const GEMINI_FIRST_TOKEN_MS: u64 = 1500;
+/// Screen captures (prompts with an image) start slower. Measured 2026-11-28: with the text
+/// deadlines most screenshot answers fell through to the local model, which takes 5.5–8.7 s to its
+/// first token with an image and answers worse. Waiting longer for the cloud is both faster and
+/// more accurate there. Text-only prompts (speech, screen reading) keep the short deadlines.
+pub const GROQ_IMAGE_FIRST_TOKEN_MS: u64 = 2000;
+pub const GEMINI_IMAGE_FIRST_TOKEN_MS: u64 = 4000;
 
 fn key(secrets: &dyn SecretStore, k: SecretKey) -> Result<Option<Secret>> {
     Ok(secrets.get(&k)?.filter(|s| !s.expose().trim().is_empty()))
@@ -116,14 +122,21 @@ pub fn build(cfg: &Config, secrets: &dyn SecretStore, clock: Arc<dyn Clock>, opt
         let b = Arc::new(BudgetTracker::new(cfg.groq_budget.clone(), clock));
         let groq = Arc::new(OpenAiCompat::groq(&opts.groq_base_url, &m.groq_model, k));
         warm.cloud.push(groq.clone());
-        fast.push(Route::new(groq).first_token_ms(cfg.timeouts.first_token_ms).budget(b.clone()));
+        fast.push(
+            Route::new(groq)
+                .first_token_ms(cfg.timeouts.first_token_ms)
+                .image_first_token_ms(GROQ_IMAGE_FIRST_TOKEN_MS.max(cfg.timeouts.first_token_ms))
+                .budget(b.clone()),
+        );
         groq_budget = Some(b);
     }
     if let Some(k) = key(secrets, SecretKey::Gemini)? {
         let g = OpenAiCompat::gemini(&opts.gemini_base_url, &m.gemini_model, k, m.gemini_tier, cfg.testing)?;
         let g = Arc::new(g);
         warm.cloud.push(g.clone());
-        fast.push(Route::new(g).first_token_ms(GEMINI_FIRST_TOKEN_MS));
+        fast.push(
+            Route::new(g).first_token_ms(GEMINI_FIRST_TOKEN_MS).image_first_token_ms(GEMINI_IMAGE_FIRST_TOKEN_MS),
+        );
     }
     // Offline in cloud mode: the local model still answers.
     fast.push(Route::new(local_answer));
@@ -191,6 +204,7 @@ mod tests {
     use super::*;
     use ssc_core::mock::MockClock;
     use ssc_core::secrets::MemorySecretStore;
+    use ssc_core::types::Prompt;
 
     /// A secret store that fails the test if anything reads it.
     struct NoSecrets;
@@ -262,6 +276,32 @@ mod tests {
         assert!(m.postcall.is_cloud());
         assert!(m.groq_budget.is_some());
         assert_eq!(m.warm.targets(), 2, "groq + gemini connections warmed; local fallback not preloaded");
+    }
+
+    #[test]
+    fn screen_captures_get_longer_first_token_deadlines() {
+        let m = build(&cloud_cfg(), &all_keys(), Arc::new(MockClock::new(0)), &RouterOptions::default()).unwrap();
+        let text = Prompt {
+            prefix: String::new(),
+            dynamic: "q".into(),
+            max_tokens: 10,
+            temperature: 0.2,
+            stop: vec![],
+            images: vec![],
+        };
+        let image = Prompt {
+            images: vec![ssc_core::types::PromptImage { mime: "image/jpeg".into(), data: vec![0xff, 0xd8] }],
+            ..text.clone()
+        };
+        let at =
+            |p: &Prompt| -> Vec<Option<u64>> { m.answers.fast_routes().iter().map(|r| r.deadline_ms(p)).collect() };
+        let ft = cloud_cfg().timeouts.first_token_ms;
+        assert_eq!(at(&text), vec![Some(ft), Some(GEMINI_FIRST_TOKEN_MS), None], "speech / screen text unchanged");
+        assert_eq!(
+            at(&image),
+            vec![Some(GROQ_IMAGE_FIRST_TOKEN_MS.max(ft)), Some(GEMINI_IMAGE_FIRST_TOKEN_MS), None],
+            "local stays last with no deadline"
+        );
     }
 
     #[test]
