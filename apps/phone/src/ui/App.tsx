@@ -4,7 +4,9 @@ import type { LinkAttempt, LinkStatus } from "@ssc/protocol";
 import { Copilot } from "../lib/copilot";
 import { connect, defaultDeviceName, forgetPairing, loadPairing, pairFromQr, takePairFromLocation, type LinkHandle, type StoredPairing } from "../lib/connection";
 import { browserVibrate } from "../lib/vibrate";
-import { AnswerCard } from "./AnswerCard";
+import { AnswerCard, answered } from "./AnswerCard";
+import { modelLabel } from "../lib/model";
+import type { Answer } from "../lib/copilot";
 import { FollowUp } from "./FollowUp";
 import { InstructionsScreen } from "./InstructionsScreen";
 import { MemoryScreen } from "./MemoryScreen";
@@ -79,6 +81,26 @@ function StatusLine({
         </>
       )}
     </div>
+  );
+}
+
+/** Top indicator: which model wrote the newest answer (after any failover on the PC). */
+export function AnswerModelLine({ answer }: { answer: Answer | undefined }) {
+  if (!answer) return null;
+  if (!answered(answer)) {
+    return (
+      <p className="answer-model answer-model-failed" data-testid="answer-model">
+        Last answer failed: see Logs
+      </p>
+    );
+  }
+  const m = modelLabel(answer.start.model);
+  return (
+    <p className="answer-model" data-testid="answer-model" title={answer.start.model}>
+      {answer.end ? "Answered by " : "Answering: "}
+      <strong>{m.name}</strong>
+      {m.provider && ` · ${m.provider}`}
+    </p>
   );
 }
 
@@ -232,6 +254,7 @@ export function App() {
     <main className="app">
       <StatusLine status={status} paired={paired} onUnpair={unpair} urls={stored.pairing.urls} attempts={attempts} />
       <HealthLine view={health} />
+      <AnswerModelLine answer={current} />
 
       {screen === "live" && (
         <section className="screen live" data-testid="live-screen">
@@ -279,6 +302,7 @@ export function App() {
                     <li key={a.id}>
                       <button type="button" className="history-item" onClick={() => setOpenAnswer(openAnswer === a.id ? null : a.id)}>
                         {a.end?.cues[0]?.text ?? a.end?.fact ?? (a.text.cue.split("\n")[0] || a.start.intent)}
+                        <span className="history-model">{answered(a) ? modelLabel(a.start.model).name : "failed"}</span>
                       </button>
                       {openAnswer === a.id && <AnswerCard copilot={copilot} answer={a} current={false} />}
                     </li>

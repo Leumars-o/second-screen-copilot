@@ -69,6 +69,9 @@ test("pair -> stream -> expand -> pin -> summary", async ({ request }) => {
     await expect(card.getByTestId("cues").locator("li")).toHaveCount(5);
     await expect(card.getByTestId("fact")).toContainText("99.9% uptime SLA");
     await expect(card.getByTestId("fact")).toContainText("pricing-2026.pdf");
+    // Which model answered: top indicator and the card chip (mock id "mock/fast").
+    await expect(page.getByTestId("answer-model")).toHaveText("Answered by fast · mock");
+    await expect(card.getByTestId("card-model")).toHaveText("fast · mock");
     expect(await page.evaluate(() => (window as unknown as { __vib: unknown[] }).__vib)).toEqual([[200, 80, 200, 80, 200]]);
     // First-paint timing goes back as a feedback command with delta_ms.
     await expect

@@ -1,6 +1,7 @@
 "use client";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { Answer, Copilot } from "../lib/copilot";
+import { modelText } from "../lib/model";
 
 /** Streamed text, appended imperatively (one text node per delta). React never re-renders it. */
 function StreamBody({ copilot, answer, showCue }: { copilot: Copilot; answer: Answer; showCue: boolean }) {
@@ -38,6 +39,11 @@ function ScreenThumb({ src }: { src: string }) {
 
 const FORMAT_LABEL = { cue: "Cues", fact: "Fact", objection: "Objection", screen: "Screen" } as const;
 
+/** The model produced text (a failed answer's `model` is only the one it meant to use). */
+export function answered(a: Answer): boolean {
+  return a.end?.reason !== "error" || a.text.cue.length + a.text.detail.length > 0;
+}
+
 export function AnswerCard({ copilot, answer, current }: { copilot: Copilot; answer: Answer; current: boolean }) {
   const end = answer.end;
   // CR-20: a screen answer is free text (answer, then working), shown as streamed.
@@ -53,6 +59,11 @@ export function AnswerCard({ copilot, answer, current }: { copilot: Copilot; ans
         <span className={`chip urgency-${answer.start.urgency}`}>{FORMAT_LABEL[answer.start.format]}</span>
         {answer.start.intent !== "none" && <span className="chip">{answer.start.intent.replace("_", " ")}</span>}
         {answer.pinned && <span className="chip chip-pin">Pinned</span>}
+        {answered(answer) && (
+          <span className="chip chip-model" data-testid="card-model" title={answer.start.model}>
+            {modelText(answer.start.model)}
+          </span>
+        )}
         {!end && <span className="live-dot" aria-label="streaming" />}
       </header>
 
