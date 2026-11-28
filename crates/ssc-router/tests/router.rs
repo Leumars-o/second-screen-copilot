@@ -9,7 +9,7 @@ use ssc_core::types::{Prompt, StreamStats, Token};
 use ssc_core::{Result, SscError};
 use ssc_router::budget::BudgetTracker;
 use ssc_router::speculative::{DEFAULT_THRESHOLD, Finalized, Speculation};
-use ssc_router::{AnswerRouter, Route, RoutedDelta};
+use ssc_router::{AnswerRouter, AttemptOutcome, Route, RoutedDelta, Trace};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -419,4 +419,109 @@ async fn dropping_a_speculation_cancels_it() {
     let s = Speculation::start("x", &launch);
     drop(s);
     assert!(seen.lock().unwrap().as_ref().unwrap().is_cancelled());
+}
+
+async fn traced(r: &AnswerRouter, tier: Tier, trace: &Trace) -> Result<ssc_router::AnswerOutcome> {
+    let (tx, mut rx) = mpsc::channel(256);
+    let detail = |_: &[String]| prompt();
+    let res = r.answer_traced(tier, &prompt(), detail, tx, &Cancel::new(), None, Some(trace)).await;
+    while rx.try_recv().is_ok() {}
+    res
+}
+
+/// Debug log: every route tried is recorded with its outcome, error kind and whether it failed over.
+#[tokio::test(start_paused = true)]
+async fn trace_records_every_route_of_a_failed_answer() {
+    let groq = Arc::new(Failing::new("groq", || SscError::RateLimited { retry_after_ms: None }, false));
+    let gem = Arc::new(MockAnswer::cue_answer("gemini", true).with_first_token_delay(Duration::from_millis(2000)));
+    let local = Arc::new(Failing::new("ollama/gemma", || SscError::Unavailable("connect failed".into()), false));
+    let r = AnswerRouter::new(
+        Mode::Cloud,
+        None,
+        vec![Route::new(groq).first_token_ms(1000), Route::new(gem).first_token_ms(1500), Route::new(local)],
+        None,
+    )
+    .unwrap();
+    let trace = Trace::default();
+    let e = traced(&r, Tier::Fast, &trace).await.unwrap_err();
+    assert!(matches!(e, SscError::Unavailable(_)));
+    let a = trace.attempts();
+    let got: Vec<_> = a.iter().map(|a| (a.model.as_str(), a.outcome, a.error_kind, a.fails_over)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("groq", AttemptOutcome::Failed, Some("rate_limited"), Some(true)),
+            ("gemini", AttemptOutcome::NoFirstToken, None, None),
+            ("ollama/gemma", AttemptOutcome::Failed, Some("unavailable"), Some(true)),
+        ]
+    );
+    assert_eq!(a[1].ms, 1500);
+    assert!(a.iter().all(|a| a.phase == "fast"));
+    assert_eq!(
+        trace.summary(),
+        "groq: rate limited; gemini: no token in 1500 ms; ollama/gemma: unavailable: connect failed"
+    );
+    assert!(trace.eventful());
+    // Serialized form (what the debug log stores): no empty fields.
+    let v = serde_json::to_value(&a[1]).unwrap();
+    assert_eq!(v, serde_json::json!({"phase": "fast", "model": "gemini", "outcome": "no_first_token", "ms": 1500}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn trace_marks_an_error_that_stops_the_chain() {
+    let groq = Arc::new(Failing::new("groq", || SscError::Invalid("http 413".into()), false));
+    let local = Arc::new(MockAnswer::cue_answer("ollama/gemma", false));
+    let r = AnswerRouter::new(Mode::Cloud, None, vec![Route::new(groq), Route::new(local.clone())], None).unwrap();
+    let trace = Trace::default();
+    assert!(traced(&r, Tier::Fast, &trace).await.is_err());
+    assert_eq!(local.calls(), 0);
+    assert_eq!(trace.summary(), "groq: invalid: http 413 (no failover)");
+}
+
+#[tokio::test(start_paused = true)]
+async fn trace_of_a_clean_answer_is_not_eventful_and_failover_success_is() {
+    let groq = Arc::new(MockAnswer::cue_answer("groq", true).with_first_token_delay(Duration::from_millis(200)));
+    let r = AnswerRouter::new(Mode::Cloud, None, vec![Route::new(groq)], None).unwrap();
+    let trace = Trace::default();
+    traced(&r, Tier::Fast, &trace).await.unwrap();
+    assert_eq!(trace.attempts().len(), 1);
+    assert_eq!(trace.attempts()[0].ms, 200, "time to first token");
+    assert!(!trace.eventful());
+
+    let groq = Arc::new(Failing::new("groq", || SscError::Timeout(900), false));
+    let gem = Arc::new(MockAnswer::cue_answer("gemini", true));
+    let r = AnswerRouter::new(Mode::Cloud, None, vec![Route::new(groq), Route::new(gem)], None).unwrap();
+    let trace = Trace::default();
+    traced(&r, Tier::Fast, &trace).await.unwrap();
+    assert!(trace.eventful());
+    assert_eq!(trace.summary(), "groq: timed out after 900 ms; answered by gemini");
+}
+
+#[tokio::test(start_paused = true)]
+async fn trace_covers_the_strong_tier_and_its_fallback() {
+    let fast = Arc::new(MockAnswer::cue_answer("groq", true));
+    let strong = Arc::new(MockAnswer::new("strong", true, &["x"]).failing(MockOutcome::Unavailable));
+    let r = AnswerRouter::new(Mode::Cloud, None, vec![Route::new(fast)], Some(Route::new(strong))).unwrap();
+    let trace = Trace::default();
+    traced(&r, Tier::Strong, &trace).await.unwrap();
+    let phases: Vec<_> = trace.attempts().iter().map(|a| (a.phase, a.model.clone(), a.outcome)).collect();
+    assert_eq!(
+        phases,
+        vec![
+            ("fast", "groq".to_string(), AttemptOutcome::Answered),
+            ("strong", "strong".to_string(), AttemptOutcome::Failed),
+            ("detail", "groq".to_string(), AttemptOutcome::Answered),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn trace_records_a_mid_stream_error() {
+    let groq = Arc::new(Failing::new("groq", || SscError::Unavailable("reset".into()), true));
+    let r = AnswerRouter::new(Mode::Cloud, None, vec![Route::new(groq)], None).unwrap();
+    let trace = Trace::default();
+    assert!(traced(&r, Tier::Fast, &trace).await.is_err());
+    let o: Vec<_> = trace.attempts().iter().map(|a| a.outcome).collect();
+    assert_eq!(o, vec![AttemptOutcome::Answered, AttemptOutcome::FailedMidStream]);
+    assert_eq!(trace.summary(), "answered by groq; groq: unavailable: reset mid-answer");
 }

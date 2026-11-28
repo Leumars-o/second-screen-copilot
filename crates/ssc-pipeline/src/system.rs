@@ -137,6 +137,8 @@ pub async fn build(cfg: Config, secrets: Arc<dyn SecretStore>, progress: Progres
     let timing = Arc::new(Timing::new(TIMING_RING));
     let background = CancellationToken::new();
     crate::timing_log::spawn(timing.clone(), dir.join("timing"), background.clone());
+    // Full answer records + every log line on disk; the phone gets one-line summaries.
+    crate::debug_log::init(dir.join("logs"), clock.now_ms());
 
     let memory = {
         let path = dir.join("memory.sqlite");

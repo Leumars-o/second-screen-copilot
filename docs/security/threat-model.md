@@ -12,6 +12,7 @@ the automated test that checks it; open defects are change requests in
 | Device keys: PC X25519 identity, paired-phone direction keys + seq counters, ACME account key, LAN TLS private key | Keychain (`device.*`) |
 | Call content: audio, screen text, transcripts, answers, summaries | RAM; text only in `~/.ssc/memory.sqlite` (transcripts only if `keep_transcripts`) |
 | User memory: About Me, profiles, docs, contacts | `~/.ssc/memory.sqlite` |
+| Diagnostics: stage timings; operational log lines and per-answer model-route outcomes (ids, sizes, error kinds; no call content) | `~/.ssc/timing/`, `~/.ssc/logs/` (daily JSONL, logs kept 14 days) |
 | Phone direction keys | PWA IndexedDB, AES-GCM-sealed under a non-extractable WebCrypto key (CR-15) |
 
 Actors: the user; the other party on the call ("them", untrusted — controls speech and often

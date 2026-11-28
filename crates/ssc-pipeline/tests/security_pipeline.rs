@@ -416,7 +416,7 @@ fn workspace_root() -> PathBuf {
 
 /// Static guard: the capture crates (audio, screen, speech-to-text) contain no file-writing or
 /// image-encoding API at all, and in the rest of the workspace only the reviewed files write to
-/// disk (config, timing, model downloads, SQLite, the paired-device id, the public certificate).
+/// disk (config, timing, the debug log, model downloads, SQLite, the paired-device id, the public certificate).
 #[test]
 fn only_reviewed_code_writes_files() {
     const WRITE_APIS: &[&str] = &[
@@ -442,6 +442,7 @@ fn only_reviewed_code_writes_files() {
         "crates/ssc-memory/src/download.rs",        // pinned model downloads
         "crates/ssc-pipeline/src/transport.rs",     // paired device id (a public-key hash)
         "crates/ssc-pipeline/src/timing_log.rs",    // daily timing JSONL (ids, stages, ms only)
+        "crates/ssc-pipeline/src/debug_log.rs",     // debug JSONL (log lines, route outcomes, sizes; no content)
         "crates/ssc-transport/src/lan_tls/cert.rs", // public certificate chain; key in keychain
     ];
     let root = workspace_root();

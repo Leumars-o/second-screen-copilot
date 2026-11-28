@@ -27,6 +27,7 @@
 //! `answer.start` is sent right before the first delta (or before `answer.end` if no delta came),
 //! so its `model` is the model that actually produced the answer, after any failover (L3).
 
+use crate::debug_log::{DebugAnswer, DebugEnd};
 use crate::instructions as instr;
 use crate::limits;
 use crate::postcall::{self, ShownAnswer};
@@ -47,7 +48,7 @@ use ssc_core::{Result, SscError};
 use ssc_memory::{AnswerRecord, Instruction, NewInstruction, SqliteMemory};
 use ssc_router::grammar::{ParsedAnswer, merge_detail};
 use ssc_router::warm::REWARM_EVERY;
-use ssc_router::{AnswerRouter, RoutedDelta, Warmer};
+use ssc_router::{AnswerRouter, RoutedDelta, Trace, Warmer};
 use ssc_trigger::{Speculation, TriggerEngine, TriggerEvent, TriggerInput, TriggerSettings, format_for};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -341,6 +342,55 @@ fn log(msg: impl AsRef<str>) {
     // CR-23: also to the phone's Logs tab (operational lines only, never prompts).
     let msg = msg.as_ref();
     ssc_core::logbus::emit(ssc_core::logbus::infer_level(msg), "ssc-pipeline", msg);
+}
+
+/// First 8 hex chars of an answer id (enough to find its record in the debug log).
+fn short_id(id: Uuid) -> String {
+    id.simple().to_string()[..8].to_string()
+}
+
+/// What the debug log needs from the request (sizes only, never content).
+struct ReqInfo {
+    speculative: bool,
+    images: usize,
+    image_bytes: usize,
+    prompt_tokens_est: u32,
+    max_tokens: u32,
+    t_req: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn debug_record(
+    inner: &Inner,
+    job: &Job,
+    req: &ReqInfo,
+    trace: &Trace,
+    end: DebugEnd,
+    error: Option<String>,
+    model: String,
+    first_token: bool,
+) {
+    let t = inner.parts.clock.now_ms();
+    crate::debug_log::record_answer(DebugAnswer {
+        t,
+        answer_id: job.answer_id,
+        end,
+        error,
+        model,
+        mode: inner.settings.config.mode,
+        trigger: job.trigger,
+        format: job.format,
+        tier: job.tier,
+        speculative: req.speculative,
+        shorter: job.shorter,
+        images: req.images,
+        image_bytes: req.image_bytes,
+        prompt_tokens_est: req.prompt_tokens_est,
+        max_tokens: req.max_tokens,
+        total_ms: t.saturating_sub(req.t_req),
+        first_token,
+        attempts: trace.attempts(),
+    });
 }
 
 impl Pipeline {
@@ -1206,8 +1256,19 @@ async fn run_answer(inner: Arc<Inner>, job: Job, cancel: CancellationToken, gate
     let (tier, c2) = (if job.shorter { Tier::Fast } else { job.tier }, answer_cancel.clone());
     let t_req = stamps.record(&inner, id, Stage::ModelRequest);
     inner.last_model_use.store(t_req, Ordering::Relaxed);
+    // Debug log: the request's size and every route tried (no prompt text).
+    let trace = Trace::default();
+    let req = ReqInfo {
+        speculative: gate.is_some(),
+        images: prompt.images.len(),
+        image_bytes: prompt.images.iter().map(|i| i.data.len()).sum(),
+        prompt_tokens_est: ssc_router::budget::estimate_tokens(&prompt),
+        max_tokens: prompt.max_tokens,
+        t_req,
+    };
+    let t2 = trace.clone();
     let mut run =
-        tokio::spawn(async move { router.answer_reporting(tier, &prompt, detail, dtx, &c2, Some(&mtx)).await });
+        tokio::spawn(async move { router.answer_traced(tier, &prompt, detail, dtx, &c2, Some(&mtx), Some(&t2)).await });
 
     // Held (speculative): buffer deltas until the decision says go / drop.
     let mut held: Vec<RoutedDelta> = Vec::new();
@@ -1246,7 +1307,9 @@ async fn run_answer(inner: Arc<Inner>, job: Job, cancel: CancellationToken, gate
             if let Ok(Err(e)) = &r
                 && !matches!(e, SscError::Cancelled)
             {
-                log(format!("speculative answer {id} failed ({e}); restarting"));
+                log(format!("speculative answer {} failed ({}); restarting", short_id(id), trace.summary()));
+                let model = mrx.borrow().clone().unwrap_or_default();
+                debug_record(&inner, &job, &req, &trace, DebugEnd::Restarted, Some(e.to_string()), model, false);
                 spawn_job(&inner, job, cancel);
                 return;
             }
@@ -1281,6 +1344,12 @@ async fn run_answer(inner: Arc<Inner>, job: Job, cancel: CancellationToken, gate
         Ok(Err(e)) => set_health(&inner, |h| h.last_answer = Some((now, CheckState::Error, e.to_string()))),
         Err(e) => set_health(&inner, |h| h.last_answer = Some((now, CheckState::Error, format!("answer task: {e}")))),
     }
+    let (end_kind, end_err) = match &res {
+        Ok(Ok(_)) => (DebugEnd::Done, None),
+        Ok(Err(SscError::Cancelled)) => (DebugEnd::Cancelled, None),
+        Ok(Err(e)) => (DebugEnd::Error, Some(e.to_string())),
+        Err(e) => (DebugEnd::Panicked, Some(e.to_string())),
+    };
     let (mut end, model) = match res {
         Ok(Ok(outcome)) => {
             let parsed = match &job.expand {
@@ -1292,14 +1361,21 @@ async fn run_answer(inner: Arc<Inner>, job: Job, cancel: CancellationToken, gate
         }
         Ok(Err(SscError::Cancelled)) => (end_with(id, AnswerEndReason::Cancelled), fallback_model()),
         Ok(Err(e)) => {
-            log(format!("answer {id} failed: {e}"));
+            // Phone: one line naming each route's outcome. Disk: the full record below.
+            let why = if trace.attempts().is_empty() { e.to_string() } else { trace.summary() };
+            ssc_core::logbus::error("ssc-pipeline", format!("answer {} failed: {why}", short_id(id)));
             (error_end(id), fallback_model())
         }
         Err(e) => {
-            log(format!("answer task {id} panicked: {e}"));
+            log(format!("answer task {} panicked: {e}", short_id(id)));
             (error_end(id), fallback_model())
         }
     };
+    if end_kind == DebugEnd::Done && trace.eventful() {
+        // Answered, but not by the first route: say which routes were passed over and why.
+        ssc_core::logbus::warn("ssc-pipeline", format!("answer {}: {}", short_id(id), trace.summary()));
+    }
+    debug_record(&inner, &job, &req, &trace, end_kind, end_err, model.clone(), first_token);
     if job.shorter {
         end.cues.truncate(SHORTER_CUES);
         for c in &mut end.cues {

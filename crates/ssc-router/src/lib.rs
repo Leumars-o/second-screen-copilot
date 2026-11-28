@@ -24,7 +24,7 @@ pub mod speculative;
 pub mod warm;
 pub mod wire;
 
-pub use answer::{AnswerOutcome, AnswerRouter, Route, RoutedDelta};
+pub use answer::{AnswerOutcome, AnswerRouter, Attempt, AttemptOutcome, Route, RoutedDelta, Trace};
 pub use decision::{Decided, DecisionRouter, DecisionSource, SystemOneDecision};
 pub use factory::{Models, RouterOptions, build};
 pub use grammar::{CueStream, ParsedAnswer, parse_answer};

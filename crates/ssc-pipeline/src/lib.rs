@@ -20,6 +20,7 @@
 //! `ssc_core::mock`.
 
 pub mod clock;
+pub mod debug_log;
 pub mod decision;
 pub mod instructions;
 pub mod limits;
