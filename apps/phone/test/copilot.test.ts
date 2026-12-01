@@ -209,3 +209,51 @@ describe("CR-24 instructions", () => {
     }
   });
 });
+
+describe("CR-25 multi-capture stack", () => {
+  const S1 = "2d9e3b4a-5f6c-4d7e-8f90-a1b2c3d4e5f6";
+  const S2 = "3e0f4c5b-6a7d-4e8f-9a01-b2c3d4e5f6a7";
+  const shot = (id: string) => ({ id, title: `Chrome — ${id.slice(0, 4)}`, thumb: "data:image/jpeg;base64,/9j/2Q==" });
+  const part = (rev: number, p: number, parts: number, items: unknown[], notice?: string) =>
+    env("screen.stack", notice ? { rev, part: p, parts, max: 6, items, notice } : { rev, part: p, parts, max: 6, items });
+
+  it("assembles a multi-part stack and keeps the notice of its rev only", () => {
+    const { c } = setup();
+    expect(c.getState().stack).toBeNull();
+    c.handle(part(3, 0, 2, [shot(S1)], "The stack is full (6 captures). Send it or remove one."));
+    expect(c.getState().stack).toBeNull(); // not complete yet
+    c.handle(part(3, 1, 2, [shot(S2)]));
+    expect(c.getState().stack!.map((s) => s.id)).toEqual([S1, S2]);
+    expect(c.getState().stackNotice).toMatch(/full/);
+    expect(c.getState().stackMax).toBe(6);
+    // An unfinished rev is dropped when the next one starts.
+    c.handle(part(4, 0, 2, [shot(S1)]));
+    c.handle(part(5, 0, 1, []));
+    expect(c.getState().stack).toEqual([]);
+    expect(c.getState().stackNotice).toBeNull();
+  });
+
+  it("sends valid commands; remove and clear are optimistic", () => {
+    const { c, sent, commands } = setup();
+    c.handle(part(1, 0, 1, [shot(S1), shot(S2)]));
+    void c.listStack();
+    void c.stackAdd();
+    void c.stackRemove(S1);
+    expect(c.getState().stack!.map((s) => s.id)).toEqual([S2]);
+    void c.stackSend("  why does line 40 throw?  ");
+    void c.stackSend("   "); // blank question: sent without text
+    void c.stackClear();
+    expect(c.getState().stack).toEqual([]);
+    expect(commands()).toEqual([
+      { action: "stack.list" },
+      { action: "stack.add" },
+      { action: "stack.remove", id: S1 },
+      { action: "stack.send", text: "why does line 40 throw?" },
+      { action: "stack.send" },
+      { action: "stack.clear" },
+    ]);
+    for (const [i, s] of sent.entries()) {
+      expect(isValidEnvelope({ v: 1, type: s.type, seq: i + 1, ts: 1, session_id: SID, payload: s.payload }), JSON.stringify(s)).toBe(true);
+    }
+  });
+});

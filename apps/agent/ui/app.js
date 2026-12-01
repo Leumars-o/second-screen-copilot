@@ -56,7 +56,7 @@ async function refreshState() {
     ? `Speech-to-text: ${state.stt || "none"} · screen reader: ${state.screen_available ? "on" : "unavailable"}`
     : "";
   const h = state.config.hotkeys;
-  $("#hotkeys").textContent = `Hotkeys: capture ${h.capture_toggle} · answer now ${h.answer_now} · answer from screen ${h.screen_answer} · save screen as instruction ${h.screen_instruction} · hide tray ${h.tray_toggle}`;
+  $("#hotkeys").textContent = `Hotkeys: capture ${h.capture_toggle} · answer now ${h.answer_now} · answer from screen ${h.screen_answer} · save screen as instruction ${h.screen_instruction} · add screen to stack ${h.screen_stack_add} · hide tray ${h.tray_toggle}`;
   $("#instr-hotkey").textContent = `${h.screen_instruction} saves the focused window as an instruction and turns it on.`;
   $("#phone-info").textContent = state.phone ? `Paired: ${state.phone} — ${state.link ?? ""}` : "No phone paired.";
   $("#lan-tls").textContent = lanTlsText(state.lan_tls);

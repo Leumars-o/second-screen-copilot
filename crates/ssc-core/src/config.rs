@@ -54,6 +54,8 @@ pub struct Hotkeys {
     pub screen_answer: String,
     /// CR-24: save the focused window as a standing instruction and turn it on.
     pub screen_instruction: String,
+    /// CR-25: add the focused window to the multi-capture stack (sent from the phone).
+    pub screen_stack_add: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +142,7 @@ impl Default for Hotkeys {
             // ⌥⇧S: ⌘⇧S is "Save As" in most Mac apps.
             screen_answer: "Alt+Shift+S".into(),
             screen_instruction: "Alt+Shift+I".into(),
+            screen_stack_add: "Alt+Shift+A".into(),
         }
     }
 }

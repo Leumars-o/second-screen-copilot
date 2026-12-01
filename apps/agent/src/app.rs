@@ -501,6 +501,13 @@ fn on_hotkey(app: &AppHandle, action: Hotkey) {
                     let _ = s.pipeline.add_instruction_from_screen().await;
                 }
             }
+            Hotkey::StackAdd => {
+                let st = app.state::<AppState>();
+                if let Some(s) = st.system.get() {
+                    // Failures (full, capture failed) are logged and shown on the phone.
+                    let _ = s.pipeline.stack_add().await;
+                }
+            }
             Hotkey::Tray => toggle_tray(&app),
         }
     });
@@ -514,6 +521,8 @@ enum Hotkey {
     Screen,
     /// CR-24: save the focused window as a standing instruction and turn it on.
     Instruction,
+    /// CR-25: add the focused window to the multi-capture stack.
+    StackAdd,
     Tray,
 }
 
@@ -524,6 +533,7 @@ fn register_hotkeys(app: &AppHandle, cfg: &Config) -> Vec<(Shortcut, Hotkey)> {
         (&cfg.hotkeys.answer_now, Hotkey::Answer),
         (&cfg.hotkeys.screen_answer, Hotkey::Screen),
         (&cfg.hotkeys.screen_instruction, Hotkey::Instruction),
+        (&cfg.hotkeys.screen_stack_add, Hotkey::StackAdd),
         (&cfg.hotkeys.tray_toggle, Hotkey::Tray),
     ] {
         match spec.parse::<Shortcut>() {
@@ -606,9 +616,11 @@ pub fn run() {
             let answer = MenuItem::with_id(app, "answer", "Answer now", true, None::<&str>)?;
             let screen = MenuItem::with_id(app, "screen", "Answer from screen", true, None::<&str>)?;
             let instruction = MenuItem::with_id(app, "instruction", "Save screen as instruction", true, None::<&str>)?;
+            let stack_add =
+                MenuItem::with_id(app, "stack_add", "Add screen to stack (send from phone)", true, None::<&str>)?;
             let open = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&capture, &answer, &screen, &instruction, &open, &quit])?;
+            let menu = Menu::with_items(app, &[&capture, &answer, &screen, &instruction, &stack_add, &open, &quit])?;
             app.manage(CaptureItem(capture));
             let mut tray = TrayIconBuilder::with_id(TRAY_ID).tooltip("Copilot: idle").menu(&menu).on_menu_event(
                 |app, ev| match ev.id.as_ref() {
@@ -616,6 +628,7 @@ pub fn run() {
                     "answer" => on_hotkey(app, Hotkey::Answer),
                     "screen" => on_hotkey(app, Hotkey::Screen),
                     "instruction" => on_hotkey(app, Hotkey::Instruction),
+                    "stack_add" => on_hotkey(app, Hotkey::StackAdd),
                     "settings" => show_settings(app),
                     "quit" => {
                         let app = app.clone();
@@ -666,7 +679,14 @@ mod tests {
     #[test]
     fn default_hotkeys_parse() {
         let h = Config::default().hotkeys;
-        for spec in [&h.capture_toggle, &h.answer_now, &h.screen_answer, &h.screen_instruction, &h.tray_toggle] {
+        for spec in [
+            &h.capture_toggle,
+            &h.answer_now,
+            &h.screen_answer,
+            &h.screen_instruction,
+            &h.screen_stack_add,
+            &h.tray_toggle,
+        ] {
             assert!(spec.parse::<Shortcut>().is_ok(), "{spec}");
         }
     }

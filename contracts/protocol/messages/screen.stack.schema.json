@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ssc.local/protocol/messages/screen.stack.schema.json",
+  "title": "ScreenStack",
+  "description": "PC -> phone (CR-25): the multi-capture stack, oldest capture first. Sent in reply to every stack command and after a capture is added from the PC hotkey. Split into parts like instruction.list (the phone replaces its stack once it holds parts 0..parts-1 of the same rev). The stack lives only in the PC's memory: it is emptied by stack.send, stack.clear and when the agent quits.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "rev",
+    "part",
+    "parts",
+    "max",
+    "items"
+  ],
+  "properties": {
+    "rev": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "part": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 19
+    },
+    "parts": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20
+    },
+    "max": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10,
+      "description": "Most captures one stack holds."
+    },
+    "items": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "title"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "\"App — window title\" of the capture."
+          },
+          "thumb": {
+            "type": "string",
+            "pattern": "^data:image/jpeg;base64,[A-Za-z0-9+/=]+$",
+            "maxLength": 41000,
+            "description": "Capture thumbnail; left out in local-only mode or when it would not fit the frame."
+          }
+        }
+      }
+    },
+    "notice": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "description": "Why the last stack command failed (capture failed, stack full). Only on the reply to that command."
+    }
+  }
+}

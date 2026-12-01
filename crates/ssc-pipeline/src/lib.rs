@@ -9,8 +9,8 @@
 //! 6. **Push**: `answer.start` / `answer.delta` / `answer.end` over [`Parts::transport`].
 //! 7. (phone renders)
 //! 8. **Commands**: regenerate, shorter, number, follow-up, expand all, pin, feedback, memory
-//!    edits, contact confirmation, standing instructions (CR-24, [`instructions`]) ([`pipeline`]
-//!    command loop).
+//!    edits, contact confirmation, standing instructions (CR-24, [`instructions`]), the multi-capture
+//!    stack (CR-25, [`stack`]) ([`pipeline`] command loop).
 //! 9. **Store**: answers, opt-in transcripts, session items, pending contact suggestions.
 //! 10. **Follow-up**: `summary.v1` + `followup.v1` on the post-call model → `session.summary`.
 //!
@@ -28,6 +28,7 @@ pub mod loopback_phone;
 pub mod pipeline;
 pub mod postcall;
 pub mod replay;
+pub mod stack;
 pub mod stats;
 pub mod stt_select;
 pub mod system;

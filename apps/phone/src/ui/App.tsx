@@ -12,6 +12,7 @@ import { InstructionsScreen } from "./InstructionsScreen";
 import { MemoryScreen } from "./MemoryScreen";
 import { HealthLine, LogsScreen, healthLine, useNow } from "./LogsScreen";
 import { PairScreen } from "./PairScreen";
+import { StackTray } from "./StackTray";
 import { ContactsScreen, SummaryScreen } from "./SummaryScreen";
 
 type Screen = "live" | "summary" | "instructions" | "memory" | "contacts" | "logs";
@@ -123,6 +124,9 @@ export function App() {
   const now = useNow(); // before any early return: hook order must not change
   /** "Read screen" pressed: the id of the answer on top at that moment (until a new one lands). */
   const [reading, setReading] = useState<string | null | undefined>(undefined);
+  /** CR-25: "Send captures" pressed: the id of the answer on top at that moment. */
+  const [sendingStack, setSendingStack] = useState<string | null | undefined>(undefined);
+  const [stackText, setStackText] = useState("");
   const [screen, setScreen] = useState<Screen>("live");
   const [openAnswer, setOpenAnswer] = useState<string | null>(null);
 
@@ -166,12 +170,14 @@ export function App() {
         if (s.state === "connected" && stored.confirmed) {
           void copilot.syncAgent();
           void copilot.listInstructions();
+          void copilot.listStack(); // CR-25
         }
       },
       onPaired: () => {
         setPaired(true);
         void copilot.syncAgent();
         void copilot.listInstructions();
+        void copilot.listStack();
       },
       onAttempt: (a) => setAttempts((prev) => [...prev, a].slice(-ATTEMPTS_KEPT)),
     });
@@ -245,6 +251,11 @@ export function App() {
     // A capture that produces nothing (no permission, PC asleep) must not leave the button stuck.
     setTimeout(() => setReading(undefined), 15_000);
   };
+  const waitingForStack = sendingStack !== undefined && (current?.id ?? null) === sendingStack;
+  const stackSent = () => {
+    setSendingStack(current?.id ?? null);
+    setTimeout(() => setSendingStack(undefined), 15_000);
+  };
   const pinned = older.filter((a) => a.pinned);
   const pendingContacts = state.summaries.flatMap((s) => s.contact_suggestions).filter((c) => state.confirmedContacts[c.id] === undefined).length;
   const lastThem = [...state.transcript].reverse().find((t) => t.speaker === "them");
@@ -273,6 +284,17 @@ export function App() {
           >
             {waitingForScreen ? "Reading the screen…" : "Read PC screen"}
           </button>
+          <StackTray
+            copilot={copilot}
+            items={state.stack}
+            max={state.stackMax}
+            notice={state.stackNotice}
+            online={online}
+            text={stackText}
+            onText={setStackText}
+            waiting={waitingForStack}
+            onSent={stackSent}
+          />
           {lastThem && (
             <p className="them" data-testid="transcript">
               {lastThem.text}

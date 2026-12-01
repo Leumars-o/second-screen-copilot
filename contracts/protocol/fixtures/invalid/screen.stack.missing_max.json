@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "type": "screen.stack",
+  "seq": 1,
+  "ts": 1763290000123,
+  "session_id": null,
+  "payload": {
+    "rev": 1,
+    "part": 0,
+    "parts": 1,
+    "items": []
+  }
+}

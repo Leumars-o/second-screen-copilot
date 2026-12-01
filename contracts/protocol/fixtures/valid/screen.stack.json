@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "type": "screen.stack",
+  "seq": 1,
+  "ts": 1763290000123,
+  "session_id": null,
+  "payload": {
+    "rev": 7,
+    "part": 0,
+    "parts": 1,
+    "max": 6,
+    "items": [
+      {
+        "id": "2d9e3b4a-5f6c-4d7e-8f90-a1b2c3d4e5f6",
+        "title": "VS Code — interview.py",
+        "thumb": "data:image/jpeg;base64,/9j/2Q=="
+      },
+      {
+        "id": "3e0f4c5b-6a7d-4e8f-9a01-b2c3d4e5f6a7",
+        "title": "Chrome — Problem 2"
+      }
+    ]
+  }
+}

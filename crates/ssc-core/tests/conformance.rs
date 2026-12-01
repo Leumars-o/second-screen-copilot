@@ -168,7 +168,7 @@ fn prompts_follow_contract() {
         "answer",
         "session",
     ];
-    for name in ["cue.v3", "fact.v2", "objection.v2", "expand.v2", "summary.v1", "followup.v1", "screen.v5"] {
+    for name in ["cue.v3", "fact.v2", "objection.v2", "expand.v2", "summary.v1", "followup.v1", "screen.v6"] {
         let p = std::fs::read_to_string(contracts().join(format!("prompts/{name}.md"))).unwrap();
         assert_eq!(p.lines().filter(|l| *l == "<<<DYNAMIC>>>").count(), 1, "{name}: one DYNAMIC marker");
         let (prefix, dynamic) = p.split_once("<<<DYNAMIC>>>").unwrap();

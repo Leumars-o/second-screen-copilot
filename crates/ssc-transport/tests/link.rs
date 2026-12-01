@@ -24,6 +24,7 @@ fn answer_start(id: Uuid) -> Message {
         urgency: Urgency::High,
         model: "groq".into(),
         thumb: None,
+        shots: None,
     })
 }
 

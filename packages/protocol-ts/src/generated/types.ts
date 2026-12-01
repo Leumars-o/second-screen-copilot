@@ -20,7 +20,8 @@ export interface Envelope {
     | "memory.snapshot"
     | "agent.status"
     | "agent.log"
-    | "instruction.list";
+    | "instruction.list"
+    | "screen.stack";
   seq: number;
   /**
    * Sender clock, unix ms.
@@ -129,6 +130,10 @@ export interface AnswerStart {
    * CR-23b: small JPEG of what the screen answer was given (≤480 px, ≤30 KB), so the user sees what the model saw.
    */
   thumb?: string;
+  /**
+   * CR-25: how many screen captures a multi-capture answer was given; thumb shows the first.
+   */
+  shots?: number;
 }
 
 // ---- command ----
@@ -228,6 +233,23 @@ export type Command =
       id: string;
     }
   | {
+      action: "stack.list";
+    }
+  | {
+      action: "stack.add";
+    }
+  | {
+      action: "stack.remove";
+      id: string;
+    }
+  | {
+      action: "stack.clear";
+    }
+  | {
+      action: "stack.send";
+      text?: string;
+    }
+  | {
       action: "contact.confirm";
       suggestion_id: string;
       accept: boolean;
@@ -305,6 +327,38 @@ export interface PairHello {
   proof: string;
 }
 
+// ---- screen.stack ----
+/**
+ * PC -> phone (CR-25): the multi-capture stack, oldest capture first. Sent in reply to every stack command and after a capture is added from the PC hotkey. Split into parts like instruction.list (the phone replaces its stack once it holds parts 0..parts-1 of the same rev). The stack lives only in the PC's memory: it is emptied by stack.send, stack.clear and when the agent quits.
+ */
+export interface ScreenStack {
+  rev: number;
+  part: number;
+  parts: number;
+  /**
+   * Most captures one stack holds.
+   */
+  max: number;
+  /**
+   * @maxItems 10
+   */
+  items: {
+    id: string;
+    /**
+     * "App — window title" of the capture.
+     */
+    title: string;
+    /**
+     * Capture thumbnail; left out in local-only mode or when it would not fit the frame.
+     */
+    thumb?: string;
+  }[];
+  /**
+   * Why the last stack command failed (capture failed, stack full). Only on the reply to that command.
+   */
+  notice?: string;
+}
+
 // ---- session.end ----
 /**
  * PC -> phone.
@@ -371,6 +425,7 @@ export interface PayloadMap {
   "instruction.list": InstructionList;
   "memory.snapshot": MemorySnapshot;
   "pair.hello": PairHello;
+  "screen.stack": ScreenStack;
   "session.end": SessionEnd;
   "session.start": SessionStart;
   "session.summary": SessionSummary;

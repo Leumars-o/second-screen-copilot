@@ -99,8 +99,8 @@ test("pair -> stream -> expand -> pin -> summary", async ({ request }) => {
     // Every answer command carries the active session id (agent.sync is session-independent:
     // it goes out on connect, before any session).
     const sessionId = (await (await request.get("/__mock/state")).json()).sessionId;
-    // Connect-time syncs (agent.sync, CR-24 instruction.list) go out before any session.
-    const answerCommands = (await mock.received(request)).filter((e) => e.type === "command" && !["agent.sync", "instruction.list"].includes(e.payload.action ?? ""));
+    // Connect-time syncs (agent.sync, CR-24 instruction.list, CR-25 stack.list) go out before any session.
+    const answerCommands = (await mock.received(request)).filter((e) => e.type === "command" && !["agent.sync", "instruction.list", "stack.list"].includes(e.payload.action ?? ""));
     expect(answerCommands.length).toBeGreaterThan(0);
     expect(answerCommands.every((e) => e.session_id === sessionId)).toBe(true);
 
@@ -391,4 +391,48 @@ test("CR-23: health line on the main screen, PC errors surface, Logs tab shows c
   await page.getByRole("button", { name: "Problems" }).click();
   await expect(lines).toHaveCount(1);
   await page.getByTestId("tab-live").click();
+});
+
+test("CR-25: multi-capture stack: add, a failed capture, remove, send with a question", async ({ request }) => {
+  await page.getByTestId("tab-live").click();
+  await expect(page.getByTestId("live-screen")).toBeVisible();
+  await expect.poll(async () => (await mock.commands(request)).some((c) => c.action === "stack.list")).toBe(true);
+  const add = page.getByTestId("stack-add");
+  await expect(add).toHaveText("Add PC screen to stack");
+  await expect(page.getByTestId("stack-card")).toHaveCount(0);
+
+  await add.click();
+  await expect(page.getByTestId("stack-shot")).toHaveCount(1);
+  await expect(add).toHaveText("Add PC screen to stack (1/6)");
+  await mock.post(request, "stack/fail-add");
+  await add.click();
+  await expect(page.getByTestId("stack-notice")).toHaveText("Couldn't capture the screen: Screen Recording permission is off");
+  await expect(add).toBeEnabled();
+  await add.click();
+  await add.click();
+  await expect(page.getByTestId("stack-shot")).toHaveCount(3);
+  await expect(page.getByTestId("stack-notice")).toHaveCount(0); // cleared by the next stack
+  await expect(page.getByTestId("stack-shot").nth(1)).toContainText("Chrome — Docs page 2");
+
+  // Remove the middle one, ask, send.
+  await page.getByTestId("stack-remove").nth(1).click();
+  await expect(page.getByTestId("stack-shot")).toHaveCount(2);
+  await expect(page.getByTestId("stack-send")).toHaveText("Send 2 captures");
+  await page.getByTestId("stack-text").fill("What does it print?");
+  await page.getByTestId("stack-send").click();
+  const card = page.getByTestId("answer-current");
+  await expect(card.getByTestId("stream-cue")).toHaveText("It prints 42 (asked).");
+  await expect(card.getByTestId("screen-shots")).toHaveText("2 captures (first shown)");
+  await expect(card.getByTestId("screen-thumb")).toBeVisible();
+  await expect(page.getByTestId("stack-card")).toHaveCount(0); // the PC emptied it
+  await expect(add).toHaveText("Add PC screen to stack");
+  const cmds = (await mock.commands(request)).filter((c) => String(c.action).startsWith("stack.") && c.action !== "stack.list");
+  expect(cmds.map((c) => c.action)).toEqual(["stack.add", "stack.add", "stack.add", "stack.add", "stack.remove", "stack.send"]);
+  expect(cmds.at(-1)).toEqual({ action: "stack.send", text: "What does it print?" });
+
+  // Clear empties it without sending.
+  await add.click();
+  await expect(page.getByTestId("stack-shot")).toHaveCount(1);
+  await page.getByTestId("stack-clear").click();
+  await expect(page.getByTestId("stack-card")).toHaveCount(0);
 });

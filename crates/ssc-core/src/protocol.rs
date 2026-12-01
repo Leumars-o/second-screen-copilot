@@ -187,6 +187,9 @@ pub struct AnswerStart {
     /// CR-23b: screen answers carry a thumbnail of what was captured (`data:image/jpeg;base64,…`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb: Option<String>,
+    /// CR-25: how many captures a multi-capture answer was given (2..); `thumb` is the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shots: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -372,6 +375,33 @@ pub struct InstructionList {
     pub notice: Option<String>,
 }
 
+/// CR-25: one capture in the multi-capture stack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackItem {
+    pub id: Uuid,
+    /// "App — window title".
+    pub title: String,
+    /// `data:image/jpeg;base64,…`; left out in local-only mode or when it would not fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
+}
+
+/// CR-25: the multi-capture stack (oldest first), split into parts under the frame cap.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenStack {
+    pub rev: u64,
+    pub part: u32,
+    pub parts: u32,
+    /// Most captures one stack holds.
+    pub max: u32,
+    pub items: Vec<StackItem>,
+    /// Why the last stack command failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
 /// Create (no `id`) or edit a memory item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -453,6 +483,22 @@ pub enum Command {
     InstructionSetActive { id: Uuid, active: bool },
     #[serde(rename = "instruction.delete")]
     InstructionDelete { id: Uuid },
+    /// CR-25: send `screen.stack` now.
+    #[serde(rename = "stack.list")]
+    StackList,
+    /// CR-25: capture the focused window into the stack.
+    #[serde(rename = "stack.add")]
+    StackAdd,
+    #[serde(rename = "stack.remove")]
+    StackRemove { id: Uuid },
+    #[serde(rename = "stack.clear")]
+    StackClear,
+    /// CR-25: answer about every capture in the stack, with the user's question if any.
+    #[serde(rename = "stack.send")]
+    StackSend {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
 }
 
 /// Every message type. Serialises adjacently as `{"type": ..., "payload": ...}`.
@@ -487,6 +533,8 @@ pub enum Message {
     AgentLog(AgentLog),
     #[serde(rename = "instruction.list")]
     InstructionList(InstructionList),
+    #[serde(rename = "screen.stack")]
+    ScreenStack(ScreenStack),
 }
 
 impl Message {
@@ -507,6 +555,7 @@ impl Message {
             Message::AgentStatus(_) => "agent.status",
             Message::AgentLog(_) => "agent.log",
             Message::InstructionList(_) => "instruction.list",
+            Message::ScreenStack(_) => "screen.stack",
         }
     }
 }
@@ -619,6 +668,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("agent.status", include_str!("../../../contracts/protocol/messages/agent.status.schema.json")),
     ("agent.log", include_str!("../../../contracts/protocol/messages/agent.log.schema.json")),
     ("instruction.list", include_str!("../../../contracts/protocol/messages/instruction.list.schema.json")),
+    ("screen.stack", include_str!("../../../contracts/protocol/messages/screen.stack.schema.json")),
 ];
 pub const ENVELOPE_SCHEMA: &str = include_str!("../../../contracts/protocol/envelope.schema.json");
 pub const QR_SCHEMA: &str = include_str!("../../../contracts/protocol/qr.schema.json");

@@ -115,6 +115,24 @@
       "required": ["action", "id"],
       "properties": { "action": { "const": "instruction.delete" }, "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" } }
     },
+    { "type": "object", "additionalProperties": false, "required": ["action"], "description": "CR-25: send screen.stack now.", "properties": { "action": { "const": "stack.list" } } },
+    { "type": "object", "additionalProperties": false, "required": ["action"], "description": "CR-25: capture the PC's focused window and add it to the stack (same capture as the screen hotkey).", "properties": { "action": { "const": "stack.add" } } },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["action", "id"],
+      "description": "CR-25: drop one capture from the stack.",
+      "properties": { "action": { "const": "stack.remove" }, "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" } }
+    },
+    { "type": "object", "additionalProperties": false, "required": ["action"], "description": "CR-25: empty the stack.", "properties": { "action": { "const": "stack.clear" } } },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["action"],
+      "description": "CR-25: answer about every capture in the stack together, with the user's typed question if any; the stack is emptied.",
+      "properties": {
+        "action": { "const": "stack.send" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 2000 }
+      }
+    },
     {
       "type": "object", "additionalProperties": false,
       "required": ["action", "suggestion_id", "accept"],

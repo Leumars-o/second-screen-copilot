@@ -24,6 +24,7 @@ import {
   type MemorySnapshot,
   type Outgoing,
   type QrPayload,
+  type ScreenStack,
   type SessionSummary,
 } from "../src/index";
 
@@ -47,6 +48,8 @@ export interface StreamAnswerOptions {
   end?: Partial<Omit<AnswerEnd, "answer_id">>;
   /** CR-23b: screen-card thumbnail (data URL). */
   thumb?: string;
+  /** CR-25: number of captures (multi-capture answers). */
+  shots?: number;
 }
 
 const DEFAULT_END: Omit<AnswerEnd, "answer_id"> = {
@@ -244,8 +247,60 @@ export class MockPc {
     this.instructions.unshift({ id: randomUUID(), active: true, created_at: now, updated_at: now, ...item });
   }
 
+  /** CR-25: the multi-capture stack, oldest first. */
+  stack: ScreenStack["items"] = [];
+  private stackRev = 0;
+  private stackShots = 0;
+  /** CR-25: make the next "stack.add" fail like a denied capture. */
+  failNextStackAdd = false;
+  static readonly STACK_MAX = 6;
+
+  /** One part per item, like instruction.list; `notice` on part 0. */
+  async sendStack(notice?: string): Promise<void> {
+    const rev = ++this.stackRev;
+    const items = this.stack;
+    const parts = Math.max(1, items.length);
+    for (let k = 0; k < parts; k++) {
+      const payload: ScreenStack = { rev, part: k, parts, max: MockPc.STACK_MAX, items: items.slice(k, k + 1) };
+      if (k === 0 && notice) payload.notice = notice;
+      await this.send({ type: "screen.stack", payload });
+    }
+  }
+
   private async onCommand(c: Command): Promise<unknown> {
     switch (c.action) {
+      case "stack.list":
+        return this.sendStack();
+      case "stack.add":
+        if (this.failNextStackAdd) {
+          this.failNextStackAdd = false;
+          return this.sendStack("Couldn't capture the screen: Screen Recording permission is off");
+        }
+        if (this.stack.length >= MockPc.STACK_MAX) return this.sendStack(`The stack is full (${MockPc.STACK_MAX} captures). Send it or remove one.`);
+        this.stack.push({ id: randomUUID(), title: `Chrome — Docs page ${++this.stackShots}`, thumb: "data:image/jpeg;base64,/9j/2Q==" });
+        return this.sendStack();
+      case "stack.remove":
+        this.stack = this.stack.filter((x) => x.id !== c.id);
+        return this.sendStack();
+      case "stack.clear":
+        this.stack = [];
+        return this.sendStack();
+      case "stack.send": {
+        if (!this.stack.length) return this.sendStack("The stack is empty: add a capture first.");
+        const shots = this.stack.length;
+        this.stack = [];
+        await this.sendStack();
+        await this.streamAnswer({
+          trigger: "command",
+          format: "screen",
+          thumb: "data:image/jpeg;base64,/9j/2Q==",
+          shots,
+          deltas: [`It prints 42${c.text ? " (asked)" : ""}.`],
+          intervalMs: 20,
+          end: { cues: [], not_in_docs: false },
+        });
+        return;
+      }
       case "instruction.list":
         return this.sendInstructions();
       case "instruction.add": {
@@ -385,6 +440,7 @@ export class MockPc {
         urgency: o.urgency ?? "high",
         model: "mock/fast",
         ...(o.thumb ? { thumb: o.thumb } : {}),
+        ...(o.shots ? { shots: o.shots } : {}),
       },
     });
     for (const d of deltas) {
@@ -435,6 +491,9 @@ export class MockPc {
             return json(this.instructions);
           case "/__mock/instructions/fail-screen":
             this.failNextInstructionScreen = true;
+            return json({ ok: true });
+          case "/__mock/stack/fail-add":
+            this.failNextStackAdd = true;
             return json({ ok: true });
           case "/__mock/drop":
             this.socket?.terminate();

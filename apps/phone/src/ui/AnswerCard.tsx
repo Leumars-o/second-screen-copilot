@@ -68,6 +68,11 @@ export function AnswerCard({ copilot, answer, current }: { copilot: Copilot; ans
       </header>
 
       {answer.start.thumb && <ScreenThumb src={answer.start.thumb} />}
+      {answer.start.shots && (
+        <p className="muted small shots" data-testid="screen-shots">
+          {answer.start.shots} captures (first shown)
+        </p>
+      )}
 
       {end?.not_in_docs && (
         <p className="not-in-docs" data-testid="not-in-docs">

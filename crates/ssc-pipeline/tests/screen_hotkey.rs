@@ -32,6 +32,9 @@ struct WordWindow {
     fail: bool,
     /// The window is read but the image capture fails (E).
     no_image: bool,
+    /// CR-25: each capture's image and text end with its capture number (1, 2, …), so the
+    /// order of a multi-capture stack is visible in the prompt.
+    numbered: bool,
 }
 
 impl WordWindow {
@@ -52,17 +55,28 @@ impl ScreenSource for WordWindow {
         Ok(Self::snap())
     }
     fn grab(&self, image: bool) -> Result<ScreenGrab> {
-        self.grabs.lock().unwrap().push(image);
+        let n = {
+            let mut g = self.grabs.lock().unwrap();
+            g.push(image);
+            g.len()
+        };
         if self.fail {
             return Err(ssc_core::SscError::Unavailable("no focused application (AXError -25204)".into()));
         }
         let mut g = ScreenGrab::from_snapshot(Self::snap(), None);
+        if self.numbered {
+            g.text = format!("{QUESTION} part{n}");
+        }
         if image && self.no_image {
             g.image_error = Some("ScreenCaptureKit capture failed: denied".into());
         } else if image {
             g.thumb = Some(vec![0xFF, 0xD8, 9, 0xFF, 0xD9]);
             g.window_size = Some((1440, 872));
-            g.image = Some(PromptImage { mime: "image/jpeg".into(), data: JPEG.to_vec() });
+            let mut data = JPEG.to_vec();
+            if self.numbered {
+                data.push(n as u8);
+            }
+            g.image = Some(PromptImage { mime: "image/jpeg".into(), data });
             g.image_size = Some((1600, 1000));
         }
         Ok(g)
@@ -166,7 +180,7 @@ async fn cloud_screen_hotkey_sends_the_image_and_window_text_and_streams_a_scree
         assert_eq!(p.images[0].data, JPEG);
         assert!(p.dynamic.contains(QUESTION), "window text reaches the model:\n{}", p.dynamic);
         assert!(p.dynamic.contains("Microsoft Word — Quiz.docx"));
-        assert!(p.prefix.contains("pressed the screen hotkey"), "screen.v5 prompt");
+        assert!(p.prefix.contains("pressed the screen hotkey"), "screen.v6 prompt");
     }
     assert_eq!(*r.screen.grabs.lock().unwrap(), vec![true]);
 
@@ -321,4 +335,146 @@ async fn follow_up_on_a_screen_card_keeps_the_screenshot_and_the_answer() {
     assert_eq!(p.images[0].data, JPEG);
     assert!(p.dynamic.contains("The user asks: why is that the answer?"), "{}", p.dynamic);
     assert!(p.dynamic.contains("Running a trained model on new data"), "earlier answer quoted:\n{}", p.dynamic);
+}
+
+// ---------- CR-25: multi-capture stack ----------
+
+fn numbered(mode: Mode, responses: &[&str]) -> Rig {
+    rig_window(mode, responses, WordWindow { numbered: true, ..Default::default() })
+}
+
+/// The next `screen.stack` with `n` items (a full one may come in several parts: the items of
+/// one rev are gathered).
+async fn wait_stack(r: &mut Rig, n: usize) -> (Vec<StackItem>, Option<String>) {
+    loop {
+        let env = r.phone.wait_for("screen.stack", |m| matches!(m, Message::ScreenStack(_))).await;
+        let Message::ScreenStack(first) = env.message else { unreachable!() };
+        let (mut items, notice) = (first.items, first.notice);
+        for _ in 1..first.parts {
+            let env = r.phone.wait_for("screen.stack part", |m| matches!(m, Message::ScreenStack(_))).await;
+            let Message::ScreenStack(p) = env.message else { unreachable!() };
+            assert_eq!(p.rev, first.rev);
+            items.extend(p.items);
+        }
+        if items.len() == n {
+            return (items, notice);
+        }
+    }
+}
+
+fn img(n: u8) -> Vec<u8> {
+    let mut d = JPEG.to_vec();
+    d.push(n);
+    d
+}
+
+#[tokio::test(start_paused = true)]
+async fn stack_captures_then_answers_them_together_with_the_typed_question() {
+    let mut r = numbered(Mode::Cloud, &[SCREEN_ANSWER, SCREEN_ANSWER]);
+    // From the phone and from the PC hotkey alike.
+    r.phone.send(None, Command::StackAdd).await;
+    let (items, notice) = wait_stack(&mut r, 1).await;
+    assert!(notice.is_none());
+    assert_eq!(items[0].title, "Microsoft Word — Quiz.docx");
+    assert_eq!(items[0].thumb.as_deref(), Some("data:image/jpeg;base64,/9gJ/9k="));
+    r.pipeline.stack_add().await.unwrap();
+    wait_stack(&mut r, 2).await;
+    r.phone.send(None, Command::StackAdd).await;
+    let (items, _) = wait_stack(&mut r, 3).await;
+    assert!(r.model.prompts.lock().unwrap().is_empty(), "nothing is answered while capturing");
+
+    // Drop the middle capture, then send with a question.
+    r.phone.send(None, Command::StackRemove { id: items[1].id }).await;
+    let (left, _) = wait_stack(&mut r, 2).await;
+    assert_eq!(left.iter().map(|i| i.id).collect::<Vec<_>>(), vec![items[0].id, items[2].id]);
+    r.phone.send(None, Command::StackSend { text: Some("  what does it print?  ".into()) }).await;
+
+    let env = r.phone.wait_for("answer.start", |m| matches!(m, Message::AnswerStart(_))).await;
+    let Message::AnswerStart(s) = env.message else { unreachable!() };
+    assert_eq!((s.format, s.trigger, s.shots), (AnswerFormat::Screen, Trigger::Command, Some(2)));
+    assert_eq!(s.thumb.as_deref(), Some("data:image/jpeg;base64,/9gJ/9k="), "the first capture's thumbnail");
+    let id = s.answer_id;
+    assert_eq!(wait_end(&mut r).await.reason, AnswerEndReason::Done);
+    // The stack was emptied (and the phone told) before the answer.
+    assert!(
+        r.phone
+            .got
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.message, Message::ScreenStack(st) if st.items.is_empty()))
+    );
+
+    {
+        let prompts = r.model.prompts.lock().unwrap();
+        let p = &prompts[0];
+        assert_eq!(
+            p.images.iter().map(|i| i.data.clone()).collect::<Vec<_>>(),
+            vec![img(1), img(3)],
+            "in capture order"
+        );
+        assert!(p.dynamic.contains("2 screen captures, in the order the user took them:"), "{}", p.dynamic);
+        assert!(p.dynamic.contains("The user asks: what does it print?"), "{}", p.dynamic);
+        assert!(p.dynamic.contains("[Capture 1: Microsoft Word — Quiz.docx]") && p.dynamic.contains("part1"));
+        assert!(p.dynamic.contains("[Capture 2: Microsoft Word — Quiz.docx]") && p.dynamic.contains("part3"));
+        assert!(!p.dynamic.contains("part2"), "the removed capture is gone");
+        assert!(p.prefix.contains("Several captures: read them together"), "screen.v6");
+    }
+
+    // "Again" keeps both captures and the typed question; no new capture.
+    r.phone.send(None, Command::Regenerate { answer_id: id }).await;
+    let env = r.phone.wait_for("again", |m| matches!(m, Message::AnswerStart(s) if s.answer_id != id)).await;
+    let Message::AnswerStart(again) = env.message else { unreachable!() };
+    assert_eq!(again.shots, Some(2));
+    wait_end(&mut r).await;
+    assert_eq!(r.screen.grabs.lock().unwrap().len(), 3);
+    let prompts = r.model.prompts.lock().unwrap();
+    assert_eq!(prompts[1].images.len(), 2);
+    assert!(prompts[1].dynamic.contains("The user asks: what does it print?"), "{}", prompts[1].dynamic);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stack_full_empty_and_failed_captures_tell_the_phone() {
+    let mut r = numbered(Mode::Cloud, &[]);
+    for k in 1..=ssc_pipeline::stack::MAX_STACK {
+        r.pipeline.stack_add().await.unwrap();
+        wait_stack(&mut r, k).await;
+    }
+    r.phone.send(None, Command::StackAdd).await;
+    let (items, notice) = wait_stack(&mut r, ssc_pipeline::stack::MAX_STACK).await;
+    assert_eq!(items.len(), 6);
+    assert_eq!(notice.as_deref(), Some("The stack is full (6 captures). Send it or remove one."));
+    assert_eq!(r.screen.grabs.lock().unwrap().len(), 6, "no capture when full");
+
+    r.phone.send(None, Command::StackClear).await;
+    wait_stack(&mut r, 0).await;
+    r.phone.send(None, Command::StackSend { text: None }).await;
+    let (_, notice) = wait_stack(&mut r, 0).await;
+    assert_eq!(notice.as_deref(), Some("The stack is empty: add a capture first."));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(r.model.prompts.lock().unwrap().is_empty());
+    assert!(!r.phone.got.lock().unwrap().iter().any(|e| matches!(e.message, Message::AnswerStart(_))));
+
+    // Cloud mode without an image: not added, and the phone is told why.
+    let mut r = rig_window(Mode::Cloud, &[], WordWindow { no_image: true, ..Default::default() });
+    r.phone.send(None, Command::StackAdd).await;
+    let (_, notice) = wait_stack(&mut r, 0).await;
+    assert!(notice.unwrap().starts_with("Couldn't capture the screen: ScreenCaptureKit capture failed"));
+    assert!(r.pipeline.stack_add().await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_only_stack_sends_the_window_text_and_no_images() {
+    let mut r = numbered(Mode::Local, &[SCREEN_ANSWER]);
+    r.pipeline.stack_add().await.unwrap();
+    r.pipeline.stack_add().await.unwrap();
+    let (items, _) = wait_stack(&mut r, 2).await;
+    assert!(items.iter().all(|i| i.thumb.is_none()), "nothing captured as an image");
+    let id = r.pipeline.stack_send(None).await.expect("two captures");
+    let end = wait_end(&mut r).await;
+    assert_eq!(end.answer_id, id);
+    assert_eq!(*r.screen.grabs.lock().unwrap(), vec![false, false]);
+    let prompts = r.model.prompts.lock().unwrap();
+    assert!(prompts[0].images.is_empty());
+    assert!(prompts[0].dynamic.contains("part1") && prompts[0].dynamic.contains("part2"));
 }

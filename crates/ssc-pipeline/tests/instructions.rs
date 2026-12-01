@@ -183,7 +183,7 @@ async fn a_screen_instruction_is_saved_in_one_step_and_its_image_goes_before_the
     let imgs: Vec<Vec<u8>> = p.images.iter().map(|i| i.data.clone()).collect();
     assert_eq!(imgs, [vec![0xFF, 0xD8, 1], vec![0xFF, 0xD8, 2]]);
     assert!(p.prefix.contains("- Notion — Interview prep (screenshot: attached image 1)"), "{}", p.prefix);
-    assert!(p.prefix.contains("Images attached before it are the user's own instruction screenshots"));
+    assert!(p.prefix.contains("Images attached before the captures are the user's own instruction screenshots"));
     assert_eq!(*r.window.grabs.lock().unwrap(), vec![true, true]);
 }
 

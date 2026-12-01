@@ -31,6 +31,7 @@ use crate::debug_log::{DebugAnswer, DebugEnd};
 use crate::instructions as instr;
 use crate::limits;
 use crate::postcall::{self, ShownAnswer};
+use crate::stack::{self as stk, MAX_STACK, Shot};
 use ssc_context::{Budget, ContextInput, Known, KnownKind, PromptKind, assemble, retrieve_and_assemble};
 use ssc_core::config::Config;
 use ssc_core::decision::Tier;
@@ -178,8 +179,9 @@ struct Job {
     expand: Option<Vec<Cue>>,
     /// Fired without a decision in local/offline mode: tag it in the background (M5).
     tag: bool,
-    /// CR-20 screen hotkey: the grabbed window (text + image) this answer is about.
-    screen: Option<Arc<ScreenGrab>>,
+    /// CR-20 screen hotkey: the grabbed window (text + image) this answer is about; several for
+    /// a multi-capture stack (CR-25), in the order taken. Empty for every other answer.
+    screen: Vec<Arc<ScreenGrab>>,
     /// Extra instruction appended to the dynamic prompt (screen "shorter" / "number").
     note: Option<&'static str>,
     /// Screen follow-ups: the earlier answer about the same screenshot (the `{{answer}}` slot).
@@ -201,18 +203,18 @@ impl Job {
             kind: PromptKind::for_format(ev.format),
             shorter: false,
             expand: None,
-            screen: None,
+            screen: vec![],
             note: None,
             prev_answer: None,
         }
     }
 
-    /// CR-20: an answer about a grabbed window.
-    fn screen(answer_id: Uuid, trigger: Trigger, profile: String, grab: Arc<ScreenGrab>) -> Self {
+    /// CR-20: an answer about a grabbed window (CR-25: or several, in the order taken).
+    fn screen(answer_id: Uuid, trigger: Trigger, profile: String, grabs: Vec<Arc<ScreenGrab>>) -> Self {
         Self {
             answer_id,
             trigger,
-            question: grab.label(),
+            question: stk::question(&grabs, None),
             format: AnswerFormat::Screen,
             intent: Intent::None,
             urgency: Urgency::High,
@@ -222,7 +224,7 @@ impl Job {
             shorter: false,
             expand: None,
             tag: false,
-            screen: Some(grab),
+            screen: grabs,
             note: None,
             prev_answer: None,
         }
@@ -285,8 +287,15 @@ struct Inner {
     tag_gate: Option<TagGate>,
     /// `frame_sent` comes from the transport, not from `send()` returning.
     external_frame_sent: bool,
-    /// answer_id → the grab a screen answer used (newest last, at most [`MAX_REMEMBERED_GRABS`]).
-    screen_grabs: Mutex<Vec<(Uuid, Arc<ScreenGrab>)>>,
+    /// answer_id → the grabs a screen answer used (newest last, at most [`MAX_REMEMBERED_GRABS`]).
+    screen_grabs: Mutex<Vec<(Uuid, Vec<Arc<ScreenGrab>>)>>,
+    /// CR-25: the multi-capture stack, oldest first (at most [`MAX_STACK`]). Never stored.
+    stack: Mutex<Vec<Shot>>,
+    /// CR-25: `screen.stack` revision (starts at the PC clock so it never repeats).
+    stack_rev: AtomicU64,
+    /// CR-25: one stack change at a time (hotkey and phone commands run in parallel): "full" is
+    /// checked against a settled stack, and lists go out in change order.
+    stack_ops: tokio::sync::Mutex<()>,
     /// CR-24: the active standing instructions (with their images), in the order they were
     /// turned on. Never stored: cleared when a capture session ends.
     instructions: Mutex<Vec<Arc<Instruction>>>,
@@ -416,6 +425,9 @@ impl Pipeline {
             instructions: Mutex::new(Vec::new()),
             instr_rev: AtomicU64::new(rev0),
             instr_ops: tokio::sync::Mutex::new(()),
+            stack: Mutex::new(Vec::new()),
+            stack_rev: AtomicU64::new(rev0),
+            stack_ops: tokio::sync::Mutex::new(()),
             health: Mutex::new(PipelineHealth::default()),
             status_provider: Mutex::new(None),
             status_now: tokio::sync::Notify::new(),
@@ -607,9 +619,9 @@ impl Pipeline {
             }
             let now = inner.parts.clock.now_ms();
             set_health(&inner, |h| h.last_grab = Some((now, CheckState::Ok, grab.label())));
-            let grab = Arc::new(grab);
-            remember_grab(&inner, id, grab.clone());
-            run_answer(inner, Job::screen(id, Trigger::Hotkey, profile, grab), cancel, None).await;
+            let grabs = vec![Arc::new(grab)];
+            remember_grab(&inner, id, grabs.clone());
+            run_answer(inner, Job::screen(id, Trigger::Hotkey, profile, grabs), cancel, None).await;
         });
         Some(id)
     }
@@ -749,6 +761,66 @@ impl Pipeline {
         let r = blocking(move || mem.delete_instruction(id)).await;
         instructions_changed(&self.inner, &r).await;
         r
+    }
+
+    /// CR-25: capture the focused window (with an image unless local-only) and add it to the
+    /// multi-capture stack. Fails, with a notice to the phone, when the stack is full or the
+    /// capture fails. Returns the capture's id.
+    pub async fn stack_add(&self) -> Result<Uuid> {
+        let _one_at_a_time = self.inner.stack_ops.lock().await;
+        let r = stack_capture(&self.inner).await;
+        stack_changed(&self.inner, &r).await;
+        r
+    }
+
+    /// CR-25: drop one capture (an unknown id is already gone: no error).
+    pub async fn stack_remove(&self, id: Uuid) {
+        let _one_at_a_time = self.inner.stack_ops.lock().await;
+        self.inner.stack.lock().unwrap().retain(|s| s.id != id);
+        push_stack(&self.inner, None).await;
+    }
+
+    /// CR-25: empty the stack.
+    pub async fn stack_clear(&self) {
+        let _one_at_a_time = self.inner.stack_ops.lock().await;
+        let n = std::mem::take(&mut *self.inner.stack.lock().unwrap()).len();
+        if n > 0 {
+            log(format!("stack cleared ({n} capture(s))"));
+        }
+        push_stack(&self.inner, None).await;
+    }
+
+    /// CR-25: answer about every capture in the stack together, with the user's question if
+    /// any, through the screen prompt. The stack is emptied. `None` when it was empty (the phone
+    /// gets a notice).
+    pub async fn stack_send(&self, text: Option<String>) -> Option<Uuid> {
+        let inner = self.inner.clone();
+        let shots = {
+            let _one_at_a_time = inner.stack_ops.lock().await;
+            let shots = std::mem::take(&mut *inner.stack.lock().unwrap());
+            let notice = shots.is_empty().then(|| "The stack is empty: add a capture first.".to_string());
+            push_stack(&inner, notice).await;
+            shots
+        };
+        if shots.is_empty() {
+            return None;
+        }
+        let id = Uuid::new_v4();
+        record(&inner, id, Stage::TriggerFired);
+        let grabs: Vec<Arc<ScreenGrab>> = shots.into_iter().map(|s| s.grab).collect();
+        let asked = text.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        log(format!("stack sent: {} capture(s){}", grabs.len(), if asked.is_some() { " with a question" } else { "" }));
+        remember_grab(&inner, id, grabs.clone());
+        let profile = current_profile(&inner);
+        let job = Job { question: stk::question(&grabs, asked), ..Job::screen(id, Trigger::Command, profile, grabs) };
+        let cancel = answer_cancel(&inner);
+        tokio::spawn(run_answer(inner, job, cancel, None));
+        Some(id)
+    }
+
+    /// CR-25: send the stack to the phone (`screen.stack`).
+    pub async fn push_stack(&self) {
+        push_stack(&self.inner, None).await;
     }
 
     /// CR-24: send the instruction list to the phone (`instruction.list`).
@@ -1093,10 +1165,11 @@ async fn ensure_start(
         intent: job.intent,
         urgency: job.urgency,
         model: limits::clip(&model, 128),
-        thumb: job.screen.as_ref().and_then(|g| g.thumb.as_ref()).map(|t| {
+        thumb: job.screen.first().and_then(|g| g.thumb.as_ref()).map(|t| {
             use base64::Engine;
             format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(t))
         }),
+        shots: (job.screen.len() > 1).then_some(job.screen.len() as u32),
     };
     send(inner, sid, Message::AnswerStart(start)).await;
 }
@@ -1179,8 +1252,8 @@ async fn run_answer(inner: Arc<Inner>, job: Job, cancel: CancellationToken, gate
     // 4. Context.
     let mem = inner.parts.memory.clone();
     let (profile_id, kind, k) = (job.profile.clone(), job.kind, inner.settings.retrieve_k);
-    // CR-20: a screen answer reads its own grab, not the watch loop's diff.
-    let screen = job.screen.as_ref().map_or(screen, |g| g.text.clone());
+    // CR-20: a screen answer reads its own grab(s), not the watch loop's diff.
+    let screen = if job.screen.is_empty() { screen } else { stk::window_text(&job.screen) };
     let mut input = ContextInput {
         transcript,
         screen,
@@ -1221,11 +1294,9 @@ async fn run_answer(inner: Arc<Inner>, job: Job, cancel: CancellationToken, gate
 
     let mut prompt: Prompt = assembled.prompt;
     prompt.images = instruction_images.clone();
-    if let Some(img) = job.screen.as_ref().and_then(|g| g.image.clone())
-        && mode != Mode::Local
-    {
-        // The screen being answered is always the last image (screen.v5).
-        prompt.images.push(img);
+    if mode != Mode::Local {
+        // The screen being answered is always the last image(s), in capture order (screen.v6).
+        prompt.images.extend(job.screen.iter().filter_map(|g| g.image.clone()));
     }
     if let Some(note) = job.note {
         prompt.dynamic.push_str(note);
@@ -1631,7 +1702,7 @@ fn command_job(inner: &Inner, m: Option<&AnswerMeta>, question: String) -> Job {
         shorter: false,
         expand: None,
         tag: false,
-        screen: None,
+        screen: vec![],
         note: None,
         prev_answer: None,
     }
@@ -1653,7 +1724,7 @@ async fn capture_failed(inner: &Arc<Inner>, id: Uuid, profile: &str, why: String
         },
         Some(why.clone()),
     );
-    let job = Job::screen(id, Trigger::Hotkey, profile.to_string(), Arc::new(empty));
+    let job = Job::screen(id, Trigger::Hotkey, profile.to_string(), vec![Arc::new(empty)]);
     let sid = inner.live.lock().unwrap().session_id;
     let (_mtx, mrx) = watch::channel::<Option<String>>(Some("none".into()));
     let mut p = Push { started: false, first_sent: false, detail_text: String::new(), all_text: String::new() };
@@ -1668,24 +1739,26 @@ fn current_profile(inner: &Inner) -> String {
     if p.is_empty() { "default".into() } else { p }
 }
 
-fn remember_grab(inner: &Inner, id: Uuid, grab: Arc<ScreenGrab>) {
+fn remember_grab(inner: &Inner, id: Uuid, grabs: Vec<Arc<ScreenGrab>>) {
     let mut g = inner.screen_grabs.lock().unwrap();
-    g.push((id, grab));
+    g.push((id, grabs));
     let excess = g.len().saturating_sub(MAX_REMEMBERED_GRABS);
     g.drain(..excess);
 }
 
-fn remembered_grab(inner: &Inner, id: Uuid) -> Option<Arc<ScreenGrab>> {
+fn remembered_grab(inner: &Inner, id: Uuid) -> Option<Vec<Arc<ScreenGrab>>> {
     inner.screen_grabs.lock().unwrap().iter().rev().find(|(k, _)| *k == id).map(|(_, g)| g.clone())
 }
 
 /// "Again" / "shorter" / "number" on a screen answer: the same grab again (CR-20). `None` when
 /// the grab is no longer remembered; the caller then grabs the screen afresh.
+/// Keeps the earlier question, so the user's typed question (a follow-up, a stack sent with
+/// text, CR-25) survives "again" / "shorter".
 fn screen_command_job(inner: &Inner, m: &AnswerMeta, of: Uuid) -> Option<Job> {
-    let grab = remembered_grab(inner, of)?;
+    let grabs = remembered_grab(inner, of)?;
     let id = Uuid::new_v4();
-    remember_grab(inner, id, grab.clone());
-    Some(Job::screen(id, Trigger::Command, m.profile.clone(), grab))
+    remember_grab(inner, id, grabs.clone());
+    Some(Job { question: m.question.clone(), ..Job::screen(id, Trigger::Command, m.profile.clone(), grabs) })
 }
 
 fn answer_cancel(inner: &Inner) -> CancellationToken {
@@ -1759,19 +1832,13 @@ async fn handle_command(inner: Arc<Inner>, c: Command) {
                 && remembered_grab(&inner, of).is_some() =>
         {
             let m = meta(&inner, of).expect("checked");
-            let grab = remembered_grab(&inner, of).expect("checked");
+            let grabs = remembered_grab(&inner, of).expect("checked");
             let id = Uuid::new_v4();
-            remember_grab(&inner, id, grab.clone());
-            let label = grab.label();
-            let question = if label.is_empty() {
-                format!("The user asks: {text}")
-            } else {
-                format!("{label}\nThe user asks: {text}")
-            };
+            remember_grab(&inner, id, grabs.clone());
             Some(Job {
-                question,
+                question: stk::question(&grabs, Some(&text)),
                 prev_answer: (!m.text.is_empty()).then(|| m.text.clone()),
-                ..Job::screen(id, Trigger::Command, m.profile.clone(), grab)
+                ..Job::screen(id, Trigger::Command, m.profile.clone(), grabs)
             })
         }
         Command::Followup { answer_id, text } => {
@@ -1836,6 +1903,26 @@ async fn handle_command(inner: Arc<Inner>, c: Command) {
         }
         Command::InstructionDelete { id } => {
             let _ = Pipeline { inner: inner.clone() }.delete_instruction(id).await;
+            None
+        }
+        Command::StackList => {
+            push_stack(&inner, None).await;
+            None
+        }
+        Command::StackAdd => {
+            let _ = Pipeline { inner: inner.clone() }.stack_add().await;
+            None
+        }
+        Command::StackRemove { id } => {
+            Pipeline { inner: inner.clone() }.stack_remove(id).await;
+            None
+        }
+        Command::StackClear => {
+            Pipeline { inner: inner.clone() }.stack_clear().await;
+            None
+        }
+        Command::StackSend { text } => {
+            let _ = Pipeline { inner: inner.clone() }.stack_send(text).await;
             None
         }
         Command::ContactConfirm { suggestion_id, accept } => {
@@ -1977,6 +2064,59 @@ async fn push_instruction_list(inner: &Arc<Inner>, notice: Option<String>) {
     let sid = inner.live.lock().unwrap().session_id;
     for part in instr::pack(rev, items, notice, instr::PART_BUDGET) {
         if !send(inner, sid, Message::InstructionList(part)).await {
+            break;
+        }
+    }
+}
+
+// ---------- CR-25: multi-capture stack ----------
+
+async fn stack_capture(inner: &Arc<Inner>) -> Result<Uuid> {
+    if inner.stack.lock().unwrap().len() >= MAX_STACK {
+        return Err(SscError::Invalid(format!("The stack is full ({MAX_STACK} captures). Send it or remove one.")));
+    }
+    let screen =
+        inner.parts.screen.clone().ok_or_else(|| SscError::Unavailable("no screen reader on this platform".into()))?;
+    // Local-only: text (with OCR) only, as for screen answers.
+    let image = inner.settings.config.mode != Mode::Local;
+    let t0 = inner.parts.clock.now_ms();
+    let grab = blocking(move || screen.grab(image))
+        .await
+        .map_err(|e| SscError::Unavailable(format!("Couldn't capture the screen: {}", error_text(&e))))?;
+    let now = inner.parts.clock.now_ms();
+    if image && grab.image.is_none() {
+        let why = grab.image_error.clone().unwrap_or_else(|| "no image".into());
+        set_health(inner, |h| h.last_grab = Some((now, CheckState::Error, why.clone())));
+        return Err(SscError::Unavailable(format!("Couldn't capture the screen: {why}")));
+    }
+    set_health(inner, |h| h.last_grab = Some((now, CheckState::Ok, grab.label())));
+    let id = Uuid::new_v4();
+    let app = if grab.app.is_empty() { "unknown".to_string() } else { grab.app.clone() };
+    let n = {
+        let mut st = inner.stack.lock().unwrap();
+        st.push(Shot { id, grab: Arc::new(grab) });
+        st.len()
+    };
+    // Metadata only, like the screen read line.
+    log(format!("stack: added {app} window, {n} of {MAX_STACK}, {} ms", now.saturating_sub(t0)));
+    Ok(id)
+}
+
+/// After a stack add: log a failure and send the stack (with the reason).
+async fn stack_changed<T>(inner: &Arc<Inner>, r: &Result<T>) {
+    let notice = r.as_ref().err().map(|e| {
+        log(format!("stack: {e}"));
+        instruction_notice(e)
+    });
+    push_stack(inner, notice).await;
+}
+
+async fn push_stack(inner: &Arc<Inner>, notice: Option<String>) {
+    let items: Vec<_> = inner.stack.lock().unwrap().iter().map(stk::wire_item).collect();
+    let rev = inner.stack_rev.fetch_add(1, Ordering::Relaxed) + 1;
+    let sid = inner.live.lock().unwrap().session_id;
+    for part in stk::pack(rev, items, notice, stk::PART_BUDGET) {
+        if !send(inner, sid, Message::ScreenStack(part)).await {
             break;
         }
     }

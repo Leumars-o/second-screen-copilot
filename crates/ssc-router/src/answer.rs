@@ -43,11 +43,14 @@ pub struct Route {
     pub image_first_token_ms: Option<u64>,
     /// Requests are reserved against this budget before the call.
     pub budget: Option<Arc<BudgetTracker>>,
+    /// Most images this model accepts in one request (CR-25). A prompt with more skips this
+    /// route: the provider would reject it with a 400, which never fails over. `None` = no cap.
+    pub max_images: Option<usize>,
 }
 
 impl Route {
     pub fn new(model: Arc<dyn AnswerModel>) -> Self {
-        Self { model, first_token_ms: None, image_first_token_ms: None, budget: None }
+        Self { model, first_token_ms: None, image_first_token_ms: None, budget: None, max_images: None }
     }
     pub fn first_token_ms(mut self, ms: u64) -> Self {
         self.first_token_ms = Some(ms);
@@ -64,6 +67,14 @@ impl Route {
     pub fn budget(mut self, b: Arc<BudgetTracker>) -> Self {
         self.budget = Some(b);
         self
+    }
+    pub fn max_images(mut self, n: usize) -> Self {
+        self.max_images = Some(n);
+        self
+    }
+    /// Whether `prompt` carries more images than this route accepts.
+    pub fn too_many_images(&self, prompt: &Prompt) -> bool {
+        self.max_images.is_some_and(|n| prompt.images.len() > n)
     }
 }
 
@@ -89,6 +100,8 @@ pub enum AttemptOutcome {
     Answered,
     /// Its budget would have crossed a cap (or it is cooling down after a 429); not called.
     BudgetSkipped,
+    /// The prompt has more images than this model accepts in one request (CR-25); not called.
+    ImagesSkipped,
     /// No token within the route's `first_token_ms`.
     NoFirstToken,
     /// Ended with no token and no error.
@@ -139,6 +152,7 @@ impl Attempt {
         match self.outcome {
             AttemptOutcome::Answered => format!("answered by {}", self.model),
             AttemptOutcome::BudgetSkipped => format!("{}: skipped (budget)", self.model),
+            AttemptOutcome::ImagesSkipped => format!("{}: skipped (too many images)", self.model),
             AttemptOutcome::NoFirstToken => format!("{}: no token in {} ms", self.model, self.ms),
             AttemptOutcome::Empty => format!("{}: empty answer", self.model),
             AttemptOutcome::Cancelled => format!("{}: cancelled", self.model),
@@ -447,6 +461,15 @@ impl AnswerRouter {
                 let e = SscError::Policy(format!("local-only mode: refusing cloud model {}", model.id()));
                 rec.note(|ph| Attempt::new(ph, model.id(), AttemptOutcome::Failed, 0).with_error(&e));
                 return Err(e);
+            }
+            if route.too_many_images(prompt) {
+                rec.note(|ph| Attempt::new(ph, model.id(), AttemptOutcome::ImagesSkipped, 0));
+                last_err = Some(SscError::Unavailable(format!(
+                    "{} takes at most {} images",
+                    model.id(),
+                    route.max_images.unwrap_or(0)
+                )));
+                continue;
             }
             if let Some(b) = &route.budget
                 && !b.try_reserve(estimate_tokens(prompt))

@@ -1,4 +1,4 @@
-//! CR-20 eval: the screen prompt (`screen.v5.md`) + a screenshot → each vision model.
+//! CR-20 eval: the screen prompt (`screen.v6.md`) + a screenshot → each vision model.
 //! Eight synthetic screens with one known answer each (`fixtures/screens`, regenerate with
 //! `gen.swift`). Graded deterministically on the answer line (text before `---`).
 //! Live (real network, keychain keys), never run by the gate:
@@ -60,7 +60,15 @@ const META: &[&str] = &[
 ];
 
 fn prompt(label: &str, window: &str, jpeg: Vec<u8>) -> Prompt {
-    let t = include_str!("../../../contracts/prompts/screen.v5.md");
+    prompt_with(label, window, image_parts(vec![jpeg]))
+}
+
+fn image_parts(jpegs: Vec<Vec<u8>>) -> Vec<PromptImage> {
+    jpegs.into_iter().map(|data| PromptImage { mime: "image/jpeg".into(), data }).collect()
+}
+
+fn prompt_with(label: &str, window: &str, images: Vec<PromptImage>) -> Prompt {
+    let t = include_str!("../../../contracts/prompts/screen.v6.md");
     let (prefix, dynamic) = t.split_once("<<<DYNAMIC>>>").unwrap();
     Prompt {
         prefix: prefix
@@ -76,7 +84,7 @@ fn prompt(label: &str, window: &str, jpeg: Vec<u8>) -> Prompt {
         max_tokens: 400,
         temperature: 0.2,
         stop: vec![],
-        images: vec![PromptImage { mime: "image/jpeg".into(), data: jpeg }],
+        images,
     }
 }
 
@@ -158,6 +166,77 @@ async fn run(m: &dyn AnswerModel, pause: std::time::Duration) -> usize {
     ok
 }
 
+/// CR-25 multi-capture: (captures in order, window label, the user's typed question, expected).
+/// Each case is one screen cut into overlapping captures so that no capture answers it alone.
+/// (captures, window label, typed question, expected)
+type StackCase = (&'static [&'static str], &'static str, Option<&'static str>, &'static [&'static str]);
+const STACK_CASES: &[StackCase] = &[
+    (&["stack_code_1", "stack_code_2"], "VS Code — interview.py", None, &["6"]),
+    (&["stack_mcq_1", "stack_mcq_2"], "Chrome — Trivia Night", None, &["mars"]),
+    (
+        &["stack_code_1", "stack_code_2"],
+        "VS Code — interview.py",
+        Some("What would it print if total started at 10?"),
+        &["16"],
+    ),
+];
+
+/// The `{{question}}` slot as the pipeline writes it for a stack (`ssc_pipeline::stack::question`).
+fn stack_question(n: usize, label: &str, asked: Option<&str>) -> String {
+    let mut q = format!("{n} screen captures, in the order the user took them:");
+    for k in 1..=n {
+        q.push_str(&format!("\n{k}. {label}"));
+    }
+    if let Some(a) = asked {
+        q.push_str(&format!("\nThe user asks: {a}"));
+    }
+    q
+}
+
+async fn run_stack(m: &dyn AnswerModel, pause: std::time::Duration) -> usize {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/screens");
+    let mut ok = 0;
+    for (i, (files, label, asked, expect)) in STACK_CASES.iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(pause).await;
+        }
+        let jpegs: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(format!("{dir}/{f}.jpg")).unwrap()).collect();
+        let window: String = (1..=files.len()).map(|k| format!("[Capture {k}: {label}]\n(no text)\n\n")).collect();
+        let (tx, mut rx) = mpsc::channel(1024);
+        let t = Instant::now();
+        let p = prompt_with(&stack_question(files.len(), label, *asked), window.trim_end(), image_parts(jpegs));
+        let res = m.stream(&p, tx, Cancel::new()).await;
+        let mut text = String::new();
+        while let Ok(tok) = rx.try_recv() {
+            text.push_str(&tok.text);
+        }
+        let name = format!("{}{}", files[0].trim_end_matches("_1"), if asked.is_some() { "+asked" } else { "" });
+        match res {
+            Ok(s) => {
+                let line = answer_line(&text);
+                let lower = text.to_lowercase();
+                let meta = META.iter().find(|m| lower.contains(*m)).copied();
+                let pass = passes(&line, expect) && meta.is_none();
+                if let Some(m) = meta {
+                    println!("     meta talk ({m:?}): {}", text.replace('\n', " | "));
+                }
+                ok += usize::from(pass);
+                println!(
+                    "{} {:<18} ttft {:>5} ms total {:>5} ms | {}",
+                    if pass { "PASS" } else { "FAIL" },
+                    name,
+                    s.first_token_ms.unwrap_or(0),
+                    t.elapsed().as_millis(),
+                    line
+                );
+            }
+            Err(e) => println!("ERR  {name:<18} {e}"),
+        }
+    }
+    println!("== {} (stack): {ok}/{} ==", m.id(), STACK_CASES.len());
+    ok
+}
+
 fn key(k: SecretKey) -> Option<ssc_core::secrets::Secret> {
     KeychainStore.get(&k).ok().flatten()
 }
@@ -185,4 +264,21 @@ async fn screen_eval_gemini() {
     let m = OpenAiCompat::gemini(GEMINI_BASE_URL, "gemini-3.5-flash-lite", k, GeminiTier::Paid, false).unwrap();
     let ok = run(&m, std::time::Duration::ZERO).await;
     assert!(ok + 1 >= CASES.len(), "{ok}/{}", CASES.len());
+}
+
+#[tokio::test]
+async fn screen_stack_eval_groq_qwen() {
+    let Some(k) = key(SecretKey::Groq) else { return println!("skip: no Groq key") };
+    let m = OpenAiCompat::groq(GROQ_BASE_URL, "qwen/qwen3.8-27b", k);
+    // Two images per case (~4-5k tokens): a minute apart, under the key's 8k tokens/min.
+    let ok = run_stack(&m, std::time::Duration::from_secs(60)).await;
+    assert_eq!(ok, STACK_CASES.len());
+}
+
+#[tokio::test]
+async fn screen_stack_eval_gemini() {
+    let Some(k) = key(SecretKey::Gemini) else { return println!("skip: no Gemini key") };
+    let m = OpenAiCompat::gemini(GEMINI_BASE_URL, "gemini-3.5-flash-lite", k, GeminiTier::Paid, false).unwrap();
+    let ok = run_stack(&m, std::time::Duration::ZERO).await;
+    assert_eq!(ok, STACK_CASES.len());
 }

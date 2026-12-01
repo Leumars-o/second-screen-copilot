@@ -11,6 +11,7 @@ import type {
   InstructionList,
   MemorySnapshot,
   Outgoing,
+  ScreenStack,
   SessionStart,
   SessionSummary,
   TranscriptPartial,
@@ -53,7 +54,15 @@ export interface CopilotState {
   instructions: InstructionList["items"] | null;
   /** CR-24: why the last instruction action failed (from the PC), cleared by the next list. */
   instructionNotice: string | null;
+  /** CR-25: the PC's multi-capture stack (oldest first), null until the PC sent it. */
+  stack: StackItem[] | null;
+  /** CR-25: most captures one stack holds (from the PC). */
+  stackMax: number;
+  /** CR-25: why the last stack action failed (from the PC), cleared by the next stack. */
+  stackNotice: string | null;
 }
+
+export type StackItem = ScreenStack["items"][number];
 
 export type InstructionItem = InstructionList["items"][number];
 
@@ -90,9 +99,14 @@ export class Copilot {
     logs: [],
     instructions: null,
     instructionNotice: null,
+    stack: null,
+    stackMax: 6,
+    stackNotice: null,
   };
   /** CR-24: parts of the instruction list being received (one rev at a time). */
   private instrParts: { rev: number; parts: Map<number, InstructionItem[]>; notice: string | null } | null = null;
+  /** CR-25: parts of the stack being received (one rev at a time). */
+  private stackParts: { rev: number; parts: Map<number, StackItem[]>; notice: string | null } | null = null;
   private readonly listeners = new Set<() => void>();
   private readonly sinks = new Map<string, DeltaSink>();
   private readonly firstDelta = new Set<string>();
@@ -177,6 +191,20 @@ export class Copilot {
         const items: InstructionItem[] = [];
         for (let k = 0; k < p.parts; k++) items.push(...(pending.parts.get(k) ?? []));
         return this.set({ instructions: items, instructionNotice: pending.notice });
+      }
+      case "screen.stack": {
+        const p = env.payload;
+        if (!this.stackParts || this.stackParts.rev !== p.rev || p.part === 0) {
+          this.stackParts = { rev: p.rev, parts: new Map(), notice: null };
+        }
+        const pending = this.stackParts;
+        if (p.notice) pending.notice = p.notice;
+        pending.parts.set(p.part, p.items);
+        if (pending.parts.size < p.parts) return;
+        this.stackParts = null;
+        const items: StackItem[] = [];
+        for (let k = 0; k < p.parts; k++) items.push(...(pending.parts.get(k) ?? []));
+        return this.set({ stack: items, stackMax: p.max, stackNotice: pending.notice });
       }
       case "transcript.partial": {
         const t = this.state.transcript;
@@ -295,6 +323,33 @@ export class Copilot {
 
   deleteInstruction(id: string): Promise<boolean> {
     return this.command({ action: "instruction.delete", id });
+  }
+
+  // ---- CR-25: multi-capture stack ----
+  listStack(): Promise<boolean> {
+    return this.command({ action: "stack.list" });
+  }
+
+  /** Asks the PC to capture its focused window into the stack. */
+  stackAdd(): Promise<boolean> {
+    return this.command({ action: "stack.add" });
+  }
+
+  stackRemove(id: string): Promise<boolean> {
+    // Optimistic: the PC's next stack confirms it.
+    if (this.state.stack) this.set({ stack: this.state.stack.filter((s) => s.id !== id) });
+    return this.command({ action: "stack.remove", id });
+  }
+
+  stackClear(): Promise<boolean> {
+    if (this.state.stack) this.set({ stack: [], stackNotice: null });
+    return this.command({ action: "stack.clear" });
+  }
+
+  /** Answers about every capture together, with the typed question if any; the PC empties the stack. */
+  stackSend(text?: string): Promise<boolean> {
+    const t = text?.trim().slice(0, 2000);
+    return this.command(t ? { action: "stack.send", text: t } : { action: "stack.send" });
   }
 
   listMemory(): void {

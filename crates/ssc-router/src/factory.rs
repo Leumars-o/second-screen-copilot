@@ -73,6 +73,11 @@ pub const GEMINI_FIRST_TOKEN_MS: u64 = 1500;
 /// more accurate there. Text-only prompts (speech, screen reading) keep the short deadlines.
 pub const GROQ_IMAGE_FIRST_TOKEN_MS: u64 = 2000;
 pub const GEMINI_IMAGE_FIRST_TOKEN_MS: u64 = 4000;
+/// CR-25: Groq's vision docs give 3 images per request for its Qwen model in one place and 5 in
+/// another (checked 2026-12-01); a request over the cap is a 400, which never fails over. The
+/// lower figure is used: a prompt with more images (a multi-capture stack, instruction
+/// screenshots) goes straight to Gemini.
+pub const GROQ_MAX_IMAGES: usize = 3;
 
 fn key(secrets: &dyn SecretStore, k: SecretKey) -> Result<Option<Secret>> {
     Ok(secrets.get(&k)?.filter(|s| !s.expose().trim().is_empty()))
@@ -126,6 +131,7 @@ pub fn build(cfg: &Config, secrets: &dyn SecretStore, clock: Arc<dyn Clock>, opt
             Route::new(groq)
                 .first_token_ms(cfg.timeouts.first_token_ms)
                 .image_first_token_ms(GROQ_IMAGE_FIRST_TOKEN_MS.max(cfg.timeouts.first_token_ms))
+                .max_images(GROQ_MAX_IMAGES)
                 .budget(b.clone()),
         );
         groq_budget = Some(b);
@@ -302,6 +308,9 @@ mod tests {
             vec![Some(GROQ_IMAGE_FIRST_TOKEN_MS.max(ft)), Some(GEMINI_IMAGE_FIRST_TOKEN_MS), None],
             "local stays last with no deadline"
         );
+        // CR-25: only Groq has an image cap.
+        let caps: Vec<Option<usize>> = m.answers.fast_routes().iter().map(|r| r.max_images).collect();
+        assert_eq!(caps, vec![Some(GROQ_MAX_IMAGES), None, None]);
     }
 
     #[test]

@@ -94,7 +94,7 @@ impl PromptKind {
             Self::Expand => include_str!("../../../contracts/prompts/expand.v2.md"),
             Self::Summary => include_str!("../../../contracts/prompts/summary.v1.md"),
             Self::Followup => include_str!("../../../contracts/prompts/followup.v1.md"),
-            Self::Screen => include_str!("../../../contracts/prompts/screen.v5.md"),
+            Self::Screen => include_str!("../../../contracts/prompts/screen.v6.md"),
         }
     }
 

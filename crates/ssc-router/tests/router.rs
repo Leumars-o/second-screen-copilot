@@ -562,3 +562,53 @@ async fn image_prompts_use_the_image_deadline() {
     let (tx, _rx) = mpsc::channel(256);
     assert_eq!(r.stream(&p, tx, &Cancel::new()).await.unwrap().model, "gemini");
 }
+
+/// CR-25: a prompt with more images than a route accepts skips that route (a provider 400 would
+/// not fail over); at or under the cap the route is used.
+#[tokio::test(start_paused = true)]
+async fn too_many_images_skips_a_capped_route() {
+    let img = ssc_core::types::PromptImage { mime: "image/jpeg".into(), data: vec![0xff, 0xd8] };
+    let mk = || {
+        let groq = Arc::new(MockAnswer::cue_answer("groq", true));
+        let gem = Arc::new(MockAnswer::cue_answer("gemini", true));
+        (
+            AnswerRouter::new(
+                Mode::Cloud,
+                None,
+                vec![Route::new(groq.clone()).max_images(3), Route::new(gem.clone())],
+                None,
+            )
+            .unwrap(),
+            groq,
+        )
+    };
+    let mut p = prompt();
+    p.images = vec![img.clone(); 3];
+    let (r, _) = mk();
+    let (tx, _rx) = mpsc::channel(256);
+    assert_eq!(r.stream(&p, tx, &Cancel::new()).await.unwrap().model, "groq", "3 images: at the cap");
+
+    p.images = vec![img; 4];
+    let (r, groq) = mk();
+    let trace = Trace::default();
+    let (tx, mut rx) = mpsc::channel(256);
+    let detail = |_: &[String]| prompt();
+    let out = r.answer_traced(Tier::Fast, &p, detail, tx, &Cancel::new(), None, Some(&trace)).await.unwrap();
+    while rx.try_recv().is_ok() {}
+    assert_eq!(out.fast.model, "gemini");
+    assert_eq!(groq.calls(), 0, "the capped route is never called");
+    assert_eq!(trace.attempts()[0].outcome, AttemptOutcome::ImagesSkipped);
+    assert_eq!(trace.summary(), "groq: skipped (too many images); answered by gemini");
+
+    // The only route is capped: the error fails over (Unavailable), it is not a 400-like Invalid.
+    let only = AnswerRouter::new(
+        Mode::Cloud,
+        None,
+        vec![Route::new(Arc::new(MockAnswer::cue_answer("groq", true))).max_images(1)],
+        None,
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(256);
+    let e = only.stream(&p, tx, &Cancel::new()).await.unwrap_err();
+    assert!(matches!(e, SscError::Unavailable(_)), "{e:?}");
+}

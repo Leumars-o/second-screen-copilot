@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "type": "command",
+  "seq": 1,
+  "ts": 1763290000123,
+  "session_id": null,
+  "payload": {
+    "action": "stack.remove",
+    "id": "2d9e3b4a-5f6c-4d7e-8f90-a1b2c3d4e5f6"
+  }
+}
