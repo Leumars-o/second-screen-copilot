@@ -53,6 +53,13 @@ impl WhisperConfig {
     }
 }
 
+/// Mute whisper.cpp / ggml's own stderr logging (model-load banners, Metal pipeline notes) for
+/// the rest of the process. For full-screen tools such as `ssc-bench listen`, where stray writes
+/// to the terminal would corrupt the display. Safe to call more than once.
+pub fn silence_native_logs() {
+    whisper_rs::install_logging_hooks();
+}
+
 pub struct WhisperStt {
     cfg: WhisperConfig,
     ctx: Arc<WhisperContext>,

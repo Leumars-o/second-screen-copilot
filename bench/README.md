@@ -82,6 +82,53 @@ runs in-process; % of one core).
   OpenSLR SLR70 (Google crowdsourced Nigerian English, CC BY-SA 4.0). Pidgin should come from
   consented tester recordings (§9). Add a 16 kHz mono PCM16 WAV and its exact transcript to fill a slot.
 
+## listen — live STT lab
+
+Watch STT engines transcribe a real two-way conversation, side by side, without the rest of the
+pipeline. It captures exactly what the agent captures (mic → **ME** via CoreAudio, system audio →
+**THEM** via ScreenCaptureKit), sends every chunk to each engine you name, and shows a live grid of
+engine × channel: streaming partials (cyan), finals, and per-final latency.
+
+```sh
+cargo build --release -p ssc-bench --features live,local-stt
+./target/release/ssc-bench listen                                  # deepgram + whisper, mic + system, until Ctrl-C
+./target/release/ssc-bench listen --engines whisper --channels system
+./target/release/ssc-bench listen --record ~/ssc-calls/call1       # also save me.wav, them.wav, segments.jsonl
+./target/release/ssc-bench listen --replay ~/ssc-calls/call1 --engines deepgram:nova-2,whisper:~/models/ggml-base.en.bin
+./target/release/ssc-bench listen --silence-ms 500 --vad-threshold 0.5 --whisper-partial-ms 500
+```
+
+- **Engines** (`--engines`, comma-separated): `deepgram[:MODEL]` (default `nova-3`, key `api.deepgram`),
+  `whisper[:GGML_FILE]` (default: the agent's downloaded `small.en`). The same engine twice is
+  fine (`whisper:a.bin,whisper:b.bin`). A new engine is one `EngineSpec` variant plus one arm in
+  `listen::live::build_engine`. Anything that implements `SttEngine` gets the grid, stats,
+  recording and replay for free.
+- **Knobs** apply to every engine in the run: `--silence-ms` (end of utterance, product default
+  300 = `question_silence_ms`), `--vad-threshold` (0.6), `--whisper-partial-ms` (1000).
+- **Record once, compare forever:** `--record DIR` writes `me.wav` / `them.wav` (16 kHz mono,
+  aligned) plus every segment. `--replay DIR` plays them back in real time, so a new engine or
+  setting is judged on exactly the same call. **Audio is written only with `--record`.** Get the
+  other side's consent before recording a real call.
+- On exit (Ctrl-C, `--seconds N`, or end of replay) it prints and writes `bench/reports/listen.md`
+  (and `DIR/summary.md`) with these metrics:
+  - **end→final**: `ends_utterance` arrival minus `speech_end`. This is what the trigger waits for,
+    so it is STT's share of answer latency.
+  - **partial lag**: how far behind the audio each partial arrives.
+  - **drops**: chunks an engine couldn't take. Fan-out never blocks, so a slow engine can't skew another.
+  - **echo?**: a ME final that matches a THEM final within 4 s, meaning the mic is hearing the
+    speakers. In the agent that would put the other side's words in your mouth; use headphones.
+  - **disagreement**: WER between engines' transcripts. It is not accuracy (there is no reference).
+  - **capture**: time to first audio, and the share of non-blank audio per channel.
+- **A channel of pure digital silence is flagged in red.** Real mics and real playback are never
+  exact zeros, so all-zero audio means macOS is handing over blank buffers:
+  - MIC: Microphone access is denied to the terminal app.
+  - SYSTEM: nothing is playing, Screen Recording isn't granted, or **the sound comes from the
+    terminal itself**. ScreenCaptureKit leaves out the capturing app's own audio, so `say` or
+    `afplay` run from the same terminal never reach THEM. Play test audio from Zoom, a browser
+    or QuickTime instead (verified 2026-11-28).
+- Run from a terminal, macOS charges Microphone and Screen Recording to the terminal app.
+  When stdout isn't a terminal, it prints one line per final instead of the grid.
+
 ## decision
 
 Runs Jev (cloud) and Tev1 4B (local, Ollama ≥ 0.35 serving `/v1/systemone`) on the labelled set

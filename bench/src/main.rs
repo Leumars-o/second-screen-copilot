@@ -1,17 +1,21 @@
 //! `ssc-bench <harness> [--live] [options]` — see bench/README.md.
 
 use anyhow::{Context, Result, bail};
-use ssc_bench::{answers, cpu, decision, default_report, latency, stt, ttft};
+use ssc_bench::{answers, cpu, decision, default_report, latency, listen, stt, ttft};
 use std::path::PathBuf;
 use std::time::Duration;
 
-const USAGE: &str = "usage: ssc-bench <latency|ttft|stt|decision|cpu|answers|all> [--live] [--out FILE] [options]
+const USAGE: &str =
+    "usage: ssc-bench <latency|ttft|stt|decision|cpu|answers|listen|all> [--live] [--out FILE] [options]
   latency  [--jsonl FILE]... [--mode cloud|local] [--enforce]
   ttft     [--runs N] [--groq-model M] [--ollama-models a,b,c]          (--live needs --features live)
   stt      [--manifest FILE] [--whisper-model FILE]                      (--live needs --features live)
   decision [--data FILE] [--jev-url URL]                                 (--live needs --features live)
   cpu      --live (--pid N | --name NAME) [--idle-secs S] [--capture-secs S] [--interval-ms MS] [--save FILE]
   answers  [--data FILE] [--model groq|ollama:<model>]                   (--live needs --features live)
+  listen   [--engines deepgram,whisper] [--channels mic,system] [--record DIR | --replay DIR]
+           [--seconds N] [--silence-ms MS] [--vad-threshold X] [--whisper-partial-ms MS]
+           live STT lab, always live (needs --features live; whisper also needs local-stt)
   all      every harness in fixture mode";
 
 struct Args {
@@ -48,6 +52,23 @@ impl Args {
         }
         Ok(())
     }
+}
+
+fn parse_channels(s: &str) -> Result<Vec<ssc_core::protocol::Speaker>> {
+    use ssc_core::protocol::Speaker;
+    let mut v = Vec::new();
+    for c in s.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+        let sp = match c {
+            "mic" | "me" => Speaker::Me,
+            "system" | "them" => Speaker::Them,
+            other => bail!("--channels: unknown channel '{other}' (mic, system)"),
+        };
+        if !v.contains(&sp) {
+            v.push(sp);
+        }
+    }
+    anyhow::ensure!(!v.is_empty(), "--channels is empty");
+    Ok(v)
 }
 
 #[cfg(not(feature = "live"))]
@@ -213,6 +234,41 @@ async fn run() -> Result<()> {
                 answers::render(&mut r, &items);
                 r.write(&out)?;
                 print!("{}", r.as_str());
+            }
+        }
+        "listen" => {
+            let engines =
+                listen::EngineSpec::parse_list(&a.value("--engines")?.unwrap_or_else(|| "deepgram,whisper".into()))?;
+            let speakers = parse_channels(&a.value("--channels")?.unwrap_or_else(|| "mic,system".into()))?;
+            let record = a.value("--record")?.map(PathBuf::from);
+            let replay = a.value("--replay")?.map(PathBuf::from);
+            let seconds = a.num("--seconds", 0)?;
+            if let (Some(r), Some(p)) = (&record, &replay) {
+                let canon = |x: &PathBuf| std::fs::canonicalize(x).unwrap_or_else(|_| x.clone());
+                anyhow::ensure!(
+                    canon(r) != canon(p),
+                    "--record and --replay are the same folder; that would overwrite the recording's segments"
+                );
+            }
+            let knobs = listen::Knobs {
+                silence_ms: a.value("--silence-ms")?.map(|v| v.parse()).transpose().context("--silence-ms")?,
+                vad_threshold: a.value("--vad-threshold")?.map(|v| v.parse()).transpose().context("--vad-threshold")?,
+                whisper_partial_ms: a
+                    .value("--whisper-partial-ms")?
+                    .map(|v| v.parse())
+                    .transpose()
+                    .context("--whisper-partial-ms")?,
+            };
+            a.done()?;
+            #[cfg(feature = "live")]
+            {
+                let o = listen::live::LiveOpts { engines, speakers, knobs, record, replay, seconds };
+                print!("{}", listen::live::run(&out, &o).await?.as_str());
+            }
+            #[cfg(not(feature = "live"))]
+            {
+                let _ = (engines, speakers, knobs, record, replay, seconds, live);
+                needs_live_feature()?;
             }
         }
         "all" => {

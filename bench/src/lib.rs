@@ -9,12 +9,14 @@
 //! - [`decision`]: Jev vs Tev1 4B accuracy per question + latency on the labelled set.
 //! - [`cpu`]: agent CPU while idle and while capturing.
 //! - [`answers`]: deterministic cue-rule checks + tester usefulness ratings.
+//! - [`listen`]: live STT lab: mic + system audio through several engines side by side.
 
 pub mod answers;
 pub mod cpu;
 pub mod decision;
 pub mod fake;
 pub mod latency;
+pub mod listen;
 #[cfg(feature = "live")]
 pub mod live;
 pub mod report;
