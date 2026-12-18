@@ -55,7 +55,12 @@
         <section id="prompter" class="view" hidden>
           <div class="viewbar pr-bar">
             <select id="pr-script" title="Script"></select>
-            <button id="pr-play" class="btn" title="Play / pause">▶</button>
+            <button id="pr-play" class="btn" title="Play / pause (⌥⇧P)">▶</button>
+            <select id="pr-mode" title="Scrolling: at a set pace, or following your voice">
+              <option value="pace">Pace</option>
+              <option value="deepgram">Voice · Deepgram</option>
+              <option value="whisper">Voice · Whisper</option>
+            </select>
             <span class="seg" title="Speaking pace"><button id="pr-slower" class="size">−</button><span id="pr-speed"></span><button id="pr-faster" class="size">+</button></span>
             <span class="seg" title="Text size"><button id="pr-smaller" class="size">A−</button><button id="pr-bigger" class="size">A+</button></span>
             <button id="pr-top" class="icon" title="Back to the start">⤒</button>
@@ -64,6 +69,7 @@
             <div id="pr-scroll"><div id="pr-text"></div></div>
             <div id="pr-marker"></div>
             <div id="pr-empty" hidden></div>
+            <button id="pr-chip" hidden></button>
           </div>
         </section>
         <section id="display" class="view" hidden>

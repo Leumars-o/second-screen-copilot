@@ -146,6 +146,17 @@ fn to_summary(r: Raw) -> Result<ScriptSummary> {
     })
 }
 
+impl Script {
+    /// What the prompter shows and voice-follow listens for: the styled document and its
+    /// read-aloud styles, or the plain text as a one-style document read aloud whole.
+    pub fn effective(&self) -> (RichDoc, Vec<u16>) {
+        match &self.rich {
+            Some(d) => (d.clone(), self.spoken.clone()),
+            None => (RichDoc::from_plain(&self.body), vec![0]),
+        }
+    }
+}
+
 impl SqliteMemory {
     /// The library, most recently changed first.
     pub fn scripts(&self) -> Result<Vec<ScriptSummary>> {

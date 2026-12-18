@@ -88,6 +88,16 @@ pub enum Action {
     Prompter {
         on: bool,
     },
+    /// CR-30: start voice-follow on a script with an engine, or stop it.
+    Follow {
+        on: bool,
+        engine: Option<ssc_pipeline::follow::session::Engine>,
+        script: Option<String>,
+    },
+    /// CR-30: the user moved the text; voice-follow carries on from this word.
+    FollowSeek {
+        token: u32,
+    },
 }
 
 /// What `overlay_action` returns. Untagged: the page tells them apart by the action it sent.
@@ -115,6 +125,9 @@ pub struct ScriptText {
     pub rich: Option<ssc_memory::rich::RichDoc>,
     /// Style indices read aloud; the page dims the others.
     pub spoken: Vec<u16>,
+    /// CR-30: the read-aloud words on screen ([block, run, utf16 start, end]); voice-follow
+    /// reports places as indices into this list.
+    pub tokens: Vec<[u32; 4]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -189,6 +202,8 @@ pub struct Snapshot {
     pub collapsed: bool,
     pub show_my_transcript: bool,
     pub notice: Option<String>,
+    /// CR-30: voice-follow engines usable now.
+    pub follow_engines: ssc_pipeline::follow::session::Engines,
 }
 
 /// Outcome of the capture self-test (once per agent run).
@@ -305,6 +320,11 @@ impl OverlayCtl {
 
     pub fn is_visible(&self) -> bool {
         self.visible.load(Ordering::SeqCst)
+    }
+
+    /// CR-30: the prompter is the view on screen (voice-follow may keep the mic on).
+    pub fn prompter_on_screen(&self) -> bool {
+        self.prompter.load(Ordering::SeqCst) && self.visible.load(Ordering::SeqCst)
     }
 
     pub fn style(&self) -> Overlay {
@@ -789,8 +809,18 @@ mod tests {
             body: "b".into(),
             rich: None,
             spoken: vec![],
+            tokens: vec![[0, 0, 0, 1]],
         });
-        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"id":"a","title":"T","body":"b","rich":null,"spoken":[]}"#);
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"id":"a","title":"T","body":"b","rich":null,"spoken":[],"tokens":[[0,0,0,1]]}"#
+        );
+        let a: Action = serde_json::from_str(r#"{"kind":"follow","on":true,"engine":"whisper","script":"x"}"#).unwrap();
+        assert!(matches!(
+            a,
+            Action::Follow { on: true, engine: Some(ssc_pipeline::follow::session::Engine::Whisper), .. }
+        ));
+        assert!(serde_json::from_str::<Action>(r#"{"kind":"follow","on":true,"engine":"openai"}"#).is_err());
     }
 
     #[test]

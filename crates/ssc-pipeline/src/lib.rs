@@ -25,6 +25,7 @@ pub mod debug_log;
 pub mod decision;
 pub mod display;
 pub mod echo;
+pub mod follow;
 pub mod instructions;
 pub mod limits;
 pub mod loopback_phone;

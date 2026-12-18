@@ -18,7 +18,7 @@ pub enum SttChoice {
 
 /// `whisper_model`: the ggml file if it exists on disk.
 pub fn choose_stt(mode: Mode, secrets: &dyn SecretStore, whisper_model: Option<PathBuf>) -> Result<SttChoice> {
-    if mode == Mode::Cloud && secrets.get(&SecretKey::Deepgram)?.is_some_and(|k| !k.expose().trim().is_empty()) {
+    if mode == Mode::Cloud && secrets.get(&SecretKey::Deepgram)?.is_some_and(|k| !k.is_empty()) {
         return Ok(SttChoice::Deepgram);
     }
     Ok(match whisper_model {

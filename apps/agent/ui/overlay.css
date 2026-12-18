@@ -105,6 +105,12 @@ body.collapsed #bar { border-bottom: none; }
 .pr-bar { flex: none; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 #pr-script { flex: 1; min-width: 0; background: #ffffff0f; border: 1px solid var(--line); border-radius: 6px; font-size: 11px; padding: 1px 4px; }
 #pr-play { width: 30px; text-align: center; }
+#pr-mode { flex: none; max-width: 118px; background: #ffffff0f; border: 1px solid var(--line); border-radius: 6px; font-size: 11px; padding: 1px 4px; }
+/* CR-30 voice-follow status: "Listening", "Following · 150 wpm", "Off script — back". */
+#pr-chip { position: absolute; right: 8px; top: 6px; z-index: 2; background: #000000a0; border: 1px solid var(--line); border-radius: 99px; padding: 2px 9px; font-size: 10.5px; color: #c6ccd8; }
+#pr-chip.off { color: #f2d488; border-color: #f2c14e55; }
+#pr-chip.err { color: #f0a0a0; }
+#pr-text p.here { background: #ffffff08; border-radius: 6px; }
 #pr-play.on { background: #3b82f633; border-color: #3b82f666; }
 #pr-speed { font-size: 10.5px; color: var(--muted); min-width: 46px; text-align: center; align-self: center; }
 #pr-wrap { flex: 1; min-height: 0; position: relative; }

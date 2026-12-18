@@ -94,6 +94,7 @@ function render(/** @type {any} */ s) {
   styleNotice = s.notice || (s.answers_to === "phone" ? "Answers go to your phone. Settings → Display → Overlay to show them here." : "");
   showNotice(styleNotice);
   if (!s.running) setStatus("", "agent starting…");
+  if (s.follow_engines) renderModes(s.follow_engines);
 }
 
 function renderListen() {
@@ -312,7 +313,10 @@ function showView(/** @type {string} */ name) {
     // The agent registers the prompter's arrow hotkeys only while it is on screen.
     act({ kind: "prompter", on: name === "prompter" });
     if (name === "prompter") prompterShown();
-    else setPlaying(false);
+    else {
+      setPlaying(false);
+      setVoice(false, false); // the agent stops the mic itself when the prompter leaves
+    }
   }
   renderTranscript();
 }
@@ -465,14 +469,18 @@ function layout() {
   prText.style.paddingTop = `${mark}px`;
   prText.style.paddingBottom = `${h - mark}px`;
   $("#pr-marker").style.top = `${mark}px`;
+  tokY = [];
 }
 new ResizeObserver(layout).observe(prScroll);
 
 function renderSpeed() {
-  $("#pr-speed").textContent = `${wpm} wpm`;
+  // Voice modes show the pace measured from your speech; Pace shows the set one.
+  const voice = prMode.value !== "pace";
+  const measured = fol && fol.state !== "waiting" ? `≈${Math.round(fol.rate * 60)} wpm` : "– wpm";
+  $("#pr-speed").textContent = voice ? measured : `${wpm} wpm`;
+  for (const b of [$("#pr-slower"), $("#pr-faster")]) b.hidden = voice;
   document.documentElement.style.setProperty("--pfs", `${pfs}px`);
 }
-renderSpeed();
 
 const maxScroll = () => Math.max(0, prScroll.scrollHeight - prScroll.clientHeight);
 
@@ -510,7 +518,10 @@ function setPlaying(/** @type {boolean} */ on) {
 let saveTimer = 0;
 prScroll.addEventListener("scroll", () => {
   // The wheel (or a click-to-jump) moved it: carry on from there.
-  if (Math.abs(prScroll.scrollTop - pos) > 2) pos = prScroll.scrollTop;
+  if (Math.abs(prScroll.scrollTop - pos) > 2) {
+    pos = prScroll.scrollTop;
+    if (voiceOn) userMoved();
+  }
   clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
     if (scriptId && maxScroll() > 0) store.set(`pos.${scriptId}`, (prScroll.scrollTop / maxScroll()).toFixed(5));
@@ -534,6 +545,7 @@ function setFont(/** @type {number} */ d) {
   pfs = Math.min(64, Math.max(16, pfs + d));
   store.set("fs", pfs);
   renderSpeed();
+  tokY = [];
   prScroll.scrollTop = pos = frac * maxScroll();
 }
 
@@ -571,6 +583,8 @@ async function loadScript(/** @type {string} */ id) {
   }
   scriptId = s.id;
   localStorage.setItem("pr.script", s.id);
+  toks = Array.isArray(s.tokens) ? s.tokens : [];
+  tokY = [];
   words = s.body.split(/\s+/).filter(Boolean).length || 1;
   const paras = s.rich
     ? richBlocks(s.rich, new Set(s.spoken))
@@ -626,13 +640,204 @@ function prompterShown() {
   loadScripts();
 }
 
-prSel.onchange = () => loadScript(prSel.value);
-$("#pr-play").onclick = () => setPlaying(!playing);
+prSel.onchange = () => {
+  setVoice(false);
+  loadScript(prSel.value);
+};
+$("#pr-play").onclick = () => togglePlay();
 $("#pr-slower").onclick = () => setPace(-10);
 $("#pr-faster").onclick = () => setPace(10);
 $("#pr-smaller").onclick = () => setFont(-2);
 $("#pr-bigger").onclick = () => setFont(2);
 $("#pr-top").onclick = () => prScroll.scrollTo({ top: 0, behavior: "smooth" });
+
+// ---------- CR-30 voice-follow ----------
+// The agent reports the word last heard (token), how long ago it was spoken, and the measured
+// pace. The text scrolls smoothly towards where the speaker should be now: the last heard word
+// plus pace × time since, up to lead_s seconds ahead (more for Whisper, which reports late). It
+// never drifts back by small amounts; jumps (skip, back, return from off script) are followed.
+
+const prMode = /** @type {HTMLSelectElement} */ ($("#pr-mode"));
+const chip = $("#pr-chip");
+/** Read-aloud words on screen: [block, run, utf16 start, end]. */
+let toks = /** @type {number[][]} */ ([]);
+/** Their y in the text (cache, cleared on layout changes). */
+let tokY = /** @type {number[]} */ ([]);
+let voiceOn = false;
+/** @type {any} */
+let fol = null;
+let holdUntil = 0; // the user is scrolling by hand
+let backUntil = 0; // a jump may scroll back
+let seekTimer = 0;
+let here = /** @type {HTMLElement | null} */ (null);
+
+prMode.value = localStorage.getItem("pr.mode") || "pace";
+renderSpeed();
+prMode.onchange = () => {
+  setVoice(false);
+  setPlaying(false);
+  localStorage.setItem("pr.mode", prMode.value);
+  renderSpeed();
+};
+
+function renderModes(/** @type {any} */ engines) {
+  for (const o of Array.from(prMode.options)) {
+    if (o.value === "pace") continue;
+    o.disabled = !engines[o.value];
+    o.title = o.disabled ? (o.value === "deepgram" ? "Needs a Deepgram key and Cloud mode" : "Needs the local speech model") : "";
+  }
+  if (prMode.selectedOptions[0]?.disabled) {
+    prMode.value = "pace";
+    renderSpeed();
+  }
+}
+
+function setChip(/** @type {string} */ text, /** @type {string} */ cls = "") {
+  chip.textContent = text;
+  chip.className = cls;
+  chip.hidden = !text;
+}
+
+function togglePlay() {
+  if (prMode.value === "pace") setPlaying(!playing);
+  else setVoice(!voiceOn);
+}
+
+async function setVoice(/** @type {boolean} */ on, tell = true) {
+  if (on && (!scriptId || !toks.length)) return setChip(toks.length ? "" : "Nothing to follow in this script", "err");
+  if (!on) {
+    const was = voiceOn;
+    voiceOn = false;
+    fol = null;
+    setHere(null);
+    setChip("");
+    $("#pr-play").textContent = "▶";
+    $("#pr-play").classList.remove("on");
+    if (was && tell) query({ kind: "follow", on: false }).catch(() => {});
+    renderSpeed();
+    return;
+  }
+  setPlaying(false);
+  setChip("Starting the microphone…");
+  try {
+    await query({ kind: "follow", on: true, engine: prMode.value, script: scriptId });
+  } catch (e) {
+    return setChip(String(e), "err");
+  }
+  voiceOn = true;
+  fol = null;
+  pos = prScroll.scrollTop;
+  setChip("Listening — start reading");
+  $("#pr-play").textContent = "❚❚";
+  $("#pr-play").classList.add("on");
+  lastV = 0;
+  requestAnimationFrame(vtick);
+}
+
+listen("overlay:follow", (/** @type {any} */ e) => {
+  if (!voiceOn) return;
+  fol = { ...e.payload, at: performance.now() };
+  if (fol.jumped) backUntil = performance.now() + 1500;
+  if (fol.state === "off_script") setChip("Off script — click to go back", "off");
+  else if (fol.state === "waiting") setChip("Listening — start reading");
+  else setChip("");
+  renderSpeed();
+});
+
+chip.onclick = () => {
+  if (fol?.state === "off_script" && fol.bookmark != null) goToToken(fol.bookmark);
+};
+
+const markY = () => Math.round(prScroll.clientHeight * MARK);
+const lineH = () => parseFloat(getComputedStyle(prText).lineHeight) || pfs * 1.4;
+
+/** The y of token `i` in the text (top of the word). */
+function yOf(/** @type {number} */ i) {
+  if (tokY[i] !== undefined) return tokY[i];
+  const [b, r, s, e] = toks[i];
+  const p = /** @type {HTMLElement | undefined} */ (prText.children[b]);
+  let y = p ? p.offsetTop : 0;
+  const node = p?.children[r]?.firstChild;
+  if (node && node.nodeType === Node.TEXT_NODE) {
+    const range = document.createRange();
+    const len = /** @type {Text} */ (node).length;
+    range.setStart(node, Math.min(s, len));
+    range.setEnd(node, Math.min(e, len));
+    const rect = range.getClientRects()[0] || range.getBoundingClientRect();
+    y = rect.top - prScroll.getBoundingClientRect().top + prScroll.scrollTop;
+  }
+  tokY[i] = y;
+  return y;
+}
+
+/** y for a fractional token index (between two words). */
+function yAt(/** @type {number} */ p) {
+  const i = Math.max(0, Math.min(toks.length - 1, Math.floor(p)));
+  const f = Math.min(1, Math.max(0, p - i));
+  const y0 = yOf(i);
+  return i + 1 < toks.length ? y0 + (yOf(i + 1) - y0) * f : y0;
+}
+
+/** The first word at or below the reading line. */
+function tokenAtMark() {
+  const y = prScroll.scrollTop + markY() - 2;
+  let lo = 0;
+  let hi = toks.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (yOf(mid) < y) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function setHere(/** @type {HTMLElement | null} */ p) {
+  if (here === p) return;
+  here?.classList.remove("here");
+  here = p;
+  here?.classList.add("here");
+}
+
+/** The user scrolled: carry on from the word now on the reading line. Off script it is only
+ *  looking around: the bookmark stays, and the agent finds the speaker wherever they resume. */
+function userMoved() {
+  holdUntil = performance.now() + 1200;
+  clearTimeout(seekTimer);
+  if (fol?.state === "off_script") return;
+  seekTimer = window.setTimeout(() => {
+    if (!voiceOn || !toks.length) return;
+    const token = tokenAtMark();
+    fol = { ...(fol || { rate: 2.3, lead_s: 3 }), token, age_ms: 0, at: performance.now(), state: "following", speaking: false, jumped: false };
+    query({ kind: "follow_seek", token }).catch(() => {});
+    setChip("");
+  }, 500);
+}
+
+function goToToken(/** @type {number} */ t) {
+  prScroll.scrollTo({ top: Math.max(0, Math.min(maxScroll(), yOf(t) - markY())), behavior: "smooth" });
+}
+
+let lastV = 0;
+function vtick(/** @type {number} */ t) {
+  if (!voiceOn) return;
+  const dt = lastV ? Math.min(0.5, (t - lastV) / 1000) : 0;
+  lastV = t;
+  const now = performance.now();
+  if (fol && fol.state === "following" && toks.length && now > holdUntil) {
+    const since = (now - fol.at) / 1000 + fol.age_ms / 1000;
+    // Speaking: run ahead at the measured pace (bounded). Paused: only a little.
+    const ahead = Math.min(since, fol.speaking ? fol.lead_s : 1.0) * fol.rate;
+    const p = Math.min(toks.length - 1, fol.token + ahead);
+    let goal = Math.max(0, Math.min(maxScroll(), yAt(p) - markY()));
+    if (goal < pos - lineH() * 0.6 && now > backUntil) goal = pos; // no drifting back
+    const tau = Math.abs(goal - pos) > prScroll.clientHeight ? 0.12 : 0.35;
+    pos += (goal - pos) * (1 - Math.exp(-dt / tau));
+    prScroll.scrollTop = pos;
+    const [b] = toks[Math.floor(p)];
+    setHere(/** @type {HTMLElement} */ (prText.children[b]) || null);
+  }
+  requestAnimationFrame(vtick);
+}
 
 listen("overlay:prompter", async (/** @type {any} */ e) => {
   const { cmd, id } = e.payload;
@@ -649,7 +854,7 @@ listen("overlay:prompter", async (/** @type {any} */ e) => {
     return;
   }
   switch (cmd) {
-    case "toggle": return setPlaying(!playing);
+    case "toggle": return togglePlay();
     case "back": return nudge(-3);
     case "forward": return nudge(3);
     case "slower": return setPace(-10);

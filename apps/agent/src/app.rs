@@ -33,6 +33,8 @@ pub struct AppState {
     handle: std::sync::OnceLock<AppHandle>,
     /// CR-26: phone / overlay routing, kept across system restarts.
     display: Arc<DisplayState>,
+    /// CR-30: the running voice-follow session (prompter), if any.
+    follow: Mutex<Option<ssc_pipeline::follow::session::FollowSession>>,
 }
 
 type Res<T> = Result<T, String>;
@@ -349,17 +351,69 @@ async fn overlay_action(app: AppHandle, window: tauri::Window, action: overlay::
                 return Err("The prompter needs the overlay to be hidden from screen sharing (see the notice).".into());
             }
             let s = memory(&st).await?.script(parse_id(&id)?).map_err(err)?.ok_or("script not found")?;
+            let (doc, spoken) = s.effective();
+            let tokens = ssc_pipeline::follow::align::ScriptWords::new(&doc, &spoken).tokens;
             Ok(Some(overlay::Reply::Script(overlay::ScriptText {
                 id: s.summary.id.to_string(),
                 title: s.summary.title,
                 body: s.body,
-                rich: s.rich,
-                spoken: s.spoken,
+                rich: Some(doc),
+                spoken,
+                tokens,
             })))
         }
         A::Prompter { on } => {
             app.state::<overlay::OverlayCtl>().set_prompter(on);
             refresh_prompter_keys(&app);
+            if !on {
+                stop_follow(&app);
+            }
+            Ok(None)
+        }
+        A::Follow { on, engine, script } => {
+            use ssc_pipeline::follow::{align, session};
+            stop_follow(&app);
+            if !on {
+                return Ok(None);
+            }
+            let engine = engine.ok_or("Pick a voice engine.")?;
+            let id = parse_id(script.as_deref().ok_or("Pick a script.")?)?;
+            let s = memory(&st).await?.script(id).map_err(err)?.ok_or("script not found")?;
+            let (doc, spoken) = s.effective();
+            let words = align::ScriptWords::new(&doc, &spoken);
+            if words.len_words() == 0 {
+                return Err("Nothing in this script is marked as read aloud (Settings → Teleprompter → Styles).".into());
+            }
+            let mode = st.cfg.lock().unwrap().mode;
+            let secrets = st.secrets.clone();
+            let stt = tauri::async_runtime::spawn_blocking(move || session::build_engine(engine, mode, &*secrets))
+                .await
+                .map_err(err)?
+                .map_err(err)?;
+            let (app2, lead) = (app.clone(), engine.lead_s());
+            let emit: session::Emit = Arc::new(move |ev| {
+                let mut v = serde_json::to_value(&ev).unwrap_or_default();
+                v["lead_s"] = lead.into();
+                let _ = tauri::Emitter::emit_to(&app2, overlay::LABEL, "overlay:follow", v);
+            });
+            let follow = session::FollowSession::start(stt, session::default_mic(), align::Aligner::new(words), emit)
+                .map_err(err)?;
+            // The prompter may have left the screen while the engine loaded: no mic then.
+            let mut slot = st.follow.lock().unwrap();
+            if !app.state::<overlay::OverlayCtl>().prompter_on_screen() {
+                follow.stop();
+                return Ok(None);
+            }
+            ssc_core::logbus::info("ssc-agent", format!("voice-follow on ({engine:?})"));
+            if let Some(old) = slot.replace(follow) {
+                old.stop(); // a second start raced this one
+            }
+            Ok(None)
+        }
+        A::FollowSeek { token } => {
+            if let Some(f) = st.follow.lock().unwrap().as_ref() {
+                f.seek(token);
+            }
             Ok(None)
         }
     }
@@ -403,6 +457,17 @@ async fn overlay_snapshot(app: &AppHandle) -> overlay::Snapshot {
         collapsed: ctl.is_collapsed(),
         show_my_transcript: style.show_my_transcript,
         notice: ctl.notice(),
+        follow_engines: {
+            let mode = st.cfg.lock().unwrap().mode;
+            ssc_pipeline::follow::session::engines(mode, &*st.secrets)
+        },
+    }
+}
+
+/// CR-30: stops voice-follow (the mic and its engine), if it runs.
+fn stop_follow(app: &AppHandle) {
+    if let Some(s) = app.state::<AppState>().follow.lock().unwrap().take() {
+        s.stop();
     }
 }
 
@@ -954,11 +1019,18 @@ fn refresh_prompter_keys(app: &AppHandle) {
 fn set_overlay_visible(app: &AppHandle, show: bool) {
     overlay::set_visible(app, show);
     refresh_prompter_keys(app);
+    if !show {
+        // The mic stops with the prompter out of sight.
+        stop_follow(app);
+    }
 }
 
 fn toggle_overlay_visible(app: &AppHandle) -> bool {
     let shown = overlay::toggle(app);
     refresh_prompter_keys(app);
+    if !shown {
+        stop_follow(app);
+    }
     shown
 }
 
@@ -1005,6 +1077,7 @@ pub fn run() {
         downloading: AtomicBool::new(false),
         handle: std::sync::OnceLock::new(),
         display: Arc::new(DisplayState::new(cfg.overlay.answers_to)),
+        follow: Mutex::new(None),
     };
     let overlay_ctl = overlay::OverlayCtl::new(state.display.clone(), cfg.overlay.clone());
     let hotkeys: Arc<Mutex<Vec<(Shortcut, Hotkey)>>> = Arc::default();

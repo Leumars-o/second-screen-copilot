@@ -59,6 +59,32 @@ pub struct Run {
 }
 
 impl RichDoc {
+    /// A plain script as a one-style document (paragraphs at blank lines), so typed and
+    /// transcribed scripts take the same path as styled ones.
+    pub fn from_plain(body: &str) -> Self {
+        let mut b = Builder::default();
+        let s =
+            b.style(StyleKey { font: String::new(), bold: false, italic: false, mono: false, rgb: None, half_pt: 24 });
+        let mut first = true;
+        for para in body.replace("\r\n", "\n").split("\n\n") {
+            // Each line its own block (typed lists and verse keep their lines).
+            let mut para_start = true;
+            for line in para.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let gap = if first {
+                    0.0
+                } else if para_start {
+                    1.6
+                } else {
+                    0.0
+                };
+                b.block(gap, 0.0, vec![(s, line.to_string())]);
+                first = false;
+                para_start = false;
+            }
+        }
+        b.finish().unwrap_or(RichDoc { styles: Vec::new(), blocks: Vec::new() })
+    }
+
     /// The text without styling: blocks separated by a blank line.
     pub fn plain(&self) -> String {
         self.blocks
@@ -1001,6 +1027,16 @@ mod tests {
         g.extend(word(1, 72., 113., 10., "Carlito", INK, "metre booth, well-"));
         g.extend(word(1, 72., 126., 10., "Carlito", INK, "Known"));
         assert_eq!(pdf::to_rich(g).unwrap().plain(), "a 6-by-6-metre booth, well- Known");
+    }
+
+    #[test]
+    fn plain_text_as_a_document() {
+        let d = RichDoc::from_plain("Hello there.\n\nFirst point\nsecond point\n\n\n  Last.  ");
+        assert_eq!(d.plain(), "Hello there.\n\nFirst point\n\nsecond point\n\nLast.");
+        assert_eq!(d.blocks.iter().map(|b| b.gap).collect::<Vec<_>>(), [0.0, 1.6, 0.0, 1.6]);
+        assert_eq!(d.styles.len(), 1);
+        d.validate().unwrap();
+        assert!(RichDoc::from_plain("  ").blocks.is_empty());
     }
 
     #[test]
