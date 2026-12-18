@@ -28,6 +28,7 @@
         <button class="item tab" data-view="transcript" title="What was said"><span class="g">≋</span><span class="l">Transcript</span></button>
         <button class="item tab" data-view="stack" title="Screen stack"><span class="g">❏</span><span class="l">Stack</span><b id="stack-n" class="badge" hidden></b></button>
         <button class="item tab" data-view="notes" title="Standing instructions"><span class="g">✎</span><span class="l">Notes</span><b id="notes-n" class="badge" hidden></b></button>
+        <button class="item tab" data-view="prompter" title="Teleprompter"><span class="g">¶</span><span class="l">Prompter</span></button>
         <span class="grow"></span>
         <button class="item tab" data-view="display" title="Size and opacity"><span class="g">◐</span><span class="l">Display</span></button>
       </nav>
@@ -51,12 +52,26 @@
           <div id="notes-items"></div>
           <div class="hint">Write or edit instructions in Settings or on the phone.</div>
         </section>
+        <section id="prompter" class="view" hidden>
+          <div class="viewbar pr-bar">
+            <select id="pr-script" title="Script"></select>
+            <button id="pr-play" class="btn" title="Play / pause">▶</button>
+            <span class="seg" title="Speaking pace"><button id="pr-slower" class="size">−</button><span id="pr-speed"></span><button id="pr-faster" class="size">+</button></span>
+            <span class="seg" title="Text size"><button id="pr-smaller" class="size">A−</button><button id="pr-bigger" class="size">A+</button></span>
+            <button id="pr-top" class="icon" title="Back to the start">⤒</button>
+          </div>
+          <div id="pr-wrap">
+            <div id="pr-scroll"><div id="pr-text"></div></div>
+            <div id="pr-marker"></div>
+            <div id="pr-empty" hidden></div>
+          </div>
+        </section>
         <section id="display" class="view" hidden>
           <div class="viewbar"><b>Display</b></div>
           <div class="field"><span>Size</span><span class="seg"><button class="size" data-size="s">S</button><button class="size" data-size="m">M</button><button class="size" data-size="l">L</button><button class="size" data-size="xl">XL</button></span></div>
           <div class="field"><span>Opacity</span><input id="opacity" type="range" min="0.2" max="1" step="0.05"></div>
           <div class="field"><span>Show my lines (You) in the transcript</span><input id="show-mine" type="checkbox"></div>
-          <div class="hint">⌥⇧O hides and restores the overlay from anywhere.</div>
+          <div class="hint">⌥⇧O hides and restores the overlay from anywhere. ⌥⇧P opens the prompter and plays or pauses it; while it's open, ⌥⇧↑/↓ scroll and ⌥⇧←/→ change the pace.</div>
           <div class="hint">Where answers go (phone, here, or both) is in Settings → Display.</div>
         </section>
         <div id="chips">

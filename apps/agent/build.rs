@@ -36,6 +36,14 @@ fn main() {
         "set_overlay",
         "toggle_overlay",
         "overlay_action",
+        "list_scripts",
+        "get_script",
+        "add_script_text",
+        "add_script_file",
+        "import_script_media",
+        "update_script",
+        "delete_script",
+        "prompter_open",
     ])))
     .expect("tauri build");
 }

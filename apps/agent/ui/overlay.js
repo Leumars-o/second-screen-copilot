@@ -2,7 +2,9 @@
 // CR-26/27 overlay page: a compact control panel and answer view.
 // In: overlay:msg (phone protocol messages mirrored by the agent: answers per the display target,
 // plus agent.status, session.*, transcript.partial, instruction.list, screen.stack while the
-// overlay is proven hidden from capture), overlay:style ({font_size, notice}), overlay:sync.
+// overlay is proven hidden from capture), overlay:style ({font_size, notice}), overlay:sync,
+// overlay:prompter ({cmd: open|toggle|back|forward|slower|faster, id?}: prompter hotkeys and
+// "Open in overlay" from Settings).
 // Out: one command, overlay_action (allowlisted in src/overlay.rs). Rendering uses textContent
 // only: answer text comes from a model and must never become markup.
 
@@ -28,6 +30,10 @@ async function act(/** @type {Record<string, unknown>} */ action) {
   }
 }
 const command = (/** @type {Record<string, unknown>} */ c) => act({ kind: "command", command: c });
+/** A read-only request whose reply is data, not the controls snapshot. Throws the error text. */
+async function query(/** @type {Record<string, unknown>} */ action) {
+  return await invoke("overlay_action", { action });
+}
 
 function el(/** @type {string} */ tag, /** @type {string} */ cls = "", /** @type {string} */ text = "") {
   const e = document.createElement(tag);
@@ -277,13 +283,13 @@ function renderTranscript() {
   // Strip: the last two finished lines plus whatever is being said now.
   const strip = $("#heard");
   strip.replaceChildren(...shown.slice(-2).map((f) => line(f.speaker, f.text, false)), ...live.map((s) => line(s, partial[s], true)));
-  strip.hidden = strip.childElementCount === 0;
+  strip.hidden = strip.childElementCount === 0 || view === "prompter";
   // Full view, newest at the bottom; stays pinned to the bottom unless scrolled up.
-  const view = $("#transcript");
-  const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 30;
+  const tx = $("#transcript");
+  const atBottom = tx.scrollHeight - tx.scrollTop - tx.clientHeight < 30;
   $("#tx-items").replaceChildren(...shown.map((f) => line(f.speaker, f.text, false)), ...live.map((s) => line(s, partial[s], true)));
   $("#tx-hint").textContent = showMine ? "Them and you" : "Them only";
-  if (atBottom) view.scrollTop = view.scrollHeight;
+  if (atBottom) tx.scrollTop = tx.scrollHeight;
 }
 
 $("#heard").onclick = () => showView("transcript");
@@ -292,13 +298,23 @@ showMineBox.onchange = () => act({ kind: "show_mine", on: showMineBox.checked })
 
 // ---------- views ----------
 
+let view = "answers";
 function showView(/** @type {string} */ name) {
+  const was = view;
+  view = name;
   for (const v of document.querySelectorAll(".view")) /** @type {HTMLElement} */ (v).hidden = v.id !== name;
   for (const b of document.querySelectorAll(".tab")) b.classList.toggle("active", /** @type {HTMLElement} */ (b).dataset.view === name);
   // Quick asks belong to answers; the ask box also carries the stack's question.
   $("#chips").hidden = name !== "answers";
   $("#ask").hidden = name !== "answers" && name !== "stack";
   input.placeholder = name === "stack" ? "Question for the stack (optional)…" : "Ask or follow up…";
+  if ((was === "prompter") !== (name === "prompter")) {
+    // The agent registers the prompter's arrow hotkeys only while it is on screen.
+    act({ kind: "prompter", on: name === "prompter" });
+    if (name === "prompter") prompterShown();
+    else setPlaying(false);
+  }
+  renderTranscript();
 }
 for (const b of document.querySelectorAll(".tab")) {
   /** @type {HTMLElement} */ (b).onclick = () => {
@@ -415,8 +431,199 @@ listen("overlay:style", (/** @type {any} */ e) => {
 
 listen("overlay:sync", () => sync());
 
+// ---------- CR-28 prompter ----------
+
+const prScroll = $("#pr-scroll");
+const prText = $("#pr-text");
+const prSel = /** @type {HTMLSelectElement} */ ($("#pr-script"));
+const MARK = 0.3; // reading line, fraction of the height
+const store = {
+  get: (/** @type {string} */ k, /** @type {number} */ d) => {
+    const v = Number(localStorage.getItem(`pr.${k}`));
+    return Number.isFinite(v) && v > 0 ? v : d;
+  },
+  set: (/** @type {string} */ k, /** @type {string | number} */ v) => localStorage.setItem(`pr.${k}`, String(v)),
+};
+let wpm = Math.min(300, Math.max(60, store.get("wpm", 140)));
+let pfs = Math.min(64, Math.max(16, store.get("fs", 28)));
+let scriptId = localStorage.getItem("pr.script") || "";
+let words = 1;
+let playing = false;
+let pos = 0; // float scrollTop while playing (scrollTop alone loses sub-pixel steps)
+let lastT = 0;
+
+function prompterNote(/** @type {string} */ text) {
+  const e = $("#pr-empty");
+  e.textContent = text;
+  e.hidden = !text;
+}
+
+/** Text padding so the first line starts on the reading line and the last can reach it. */
+function layout() {
+  const h = prScroll.clientHeight;
+  const mark = Math.round(h * MARK);
+  prText.style.paddingTop = `${mark}px`;
+  prText.style.paddingBottom = `${h - mark}px`;
+  $("#pr-marker").style.top = `${mark}px`;
+}
+new ResizeObserver(layout).observe(prScroll);
+
+function renderSpeed() {
+  $("#pr-speed").textContent = `${wpm} wpm`;
+  document.documentElement.style.setProperty("--pfs", `${pfs}px`);
+}
+renderSpeed();
+
+const maxScroll = () => Math.max(0, prScroll.scrollHeight - prScroll.clientHeight);
+
+/** Pixels a second for the pace: the text's height per word times words a second. */
+function pxPerSec() {
+  const textH = prText.scrollHeight - prScroll.clientHeight; // minus the two paddings
+  return (Math.max(textH, 1) / Math.max(words, 1)) * (wpm / 60);
+}
+
+function tick(/** @type {number} */ t) {
+  if (!playing) return;
+  // Frames can come slowly (busy machine, throttled page): time decides the distance. Only a
+  // long stall (> 0.5 s) is not caught up, so the text never leaps.
+  const dt = lastT ? Math.min(0.5, (t - lastT) / 1000) : 0;
+  lastT = t;
+  pos = Math.min(maxScroll(), pos + pxPerSec() * dt);
+  prScroll.scrollTop = pos;
+  if (pos >= maxScroll()) return setPlaying(false);
+  requestAnimationFrame(tick);
+}
+
+function setPlaying(/** @type {boolean} */ on) {
+  if (on && (!scriptId || !prText.childElementCount)) on = false;
+  if (on && pos >= maxScroll() - 1) pos = 0; // at the end: play again from the top
+  playing = on;
+  $("#pr-play").textContent = on ? "❚❚" : "▶";
+  $("#pr-play").classList.toggle("on", on);
+  if (on) {
+    pos = prScroll.scrollTop;
+    lastT = 0;
+    requestAnimationFrame(tick);
+  }
+}
+
+let saveTimer = 0;
+prScroll.addEventListener("scroll", () => {
+  // The wheel (or a click-to-jump) moved it: carry on from there.
+  if (Math.abs(prScroll.scrollTop - pos) > 2) pos = prScroll.scrollTop;
+  clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    if (scriptId && maxScroll() > 0) store.set(`pos.${scriptId}`, (prScroll.scrollTop / maxScroll()).toFixed(5));
+  }, 300);
+});
+
+/** Moves by `lines` lines of text (negative = back). */
+function nudge(/** @type {number} */ lines) {
+  const lh = parseFloat(getComputedStyle(prText).lineHeight) || pfs * 1.4;
+  prScroll.scrollTo({ top: Math.max(0, Math.min(maxScroll(), prScroll.scrollTop + lines * lh)), behavior: "smooth" });
+}
+
+function setPace(/** @type {number} */ d) {
+  wpm = Math.min(300, Math.max(60, wpm + d));
+  store.set("wpm", wpm);
+  renderSpeed();
+}
+
+function setFont(/** @type {number} */ d) {
+  const frac = maxScroll() > 0 ? prScroll.scrollTop / maxScroll() : 0;
+  pfs = Math.min(64, Math.max(16, pfs + d));
+  store.set("fs", pfs);
+  renderSpeed();
+  prScroll.scrollTop = pos = frac * maxScroll();
+}
+
+async function loadScripts() {
+  let list = [];
+  try {
+    list = (await query({ kind: "scripts" })).scripts;
+  } catch (e) {
+    prSel.replaceChildren();
+    return prompterNote(String(e));
+  }
+  prSel.replaceChildren(...list.map((/** @type {any} */ s) => {
+    const o = /** @type {HTMLOptionElement} */ (el("option", "", s.title));
+    o.value = s.id;
+    return o;
+  }));
+  if (!list.length) {
+    scriptId = "";
+    prText.replaceChildren();
+    return prompterNote("No scripts yet. Add one in Settings → Teleprompter (paste text, a document, or a recording).");
+  }
+  if (!list.some((/** @type {any} */ s) => s.id === scriptId)) scriptId = list[0].id;
+  prSel.value = scriptId;
+  await loadScript(scriptId);
+}
+
+async function loadScript(/** @type {string} */ id) {
+  setPlaying(false);
+  let s;
+  try {
+    s = await query({ kind: "script", id });
+  } catch (e) {
+    prText.replaceChildren();
+    return prompterNote(String(e));
+  }
+  scriptId = s.id;
+  localStorage.setItem("pr.script", s.id);
+  words = s.body.split(/\s+/).filter(Boolean).length || 1;
+  const paras = s.body.split(/\n\s*\n/).map((/** @type {string} */ t) => t.trim()).filter(Boolean);
+  prText.replaceChildren(...paras.map((/** @type {string} */ t) => {
+    const p = el("p", "", t);
+    p.onclick = () => prScroll.scrollTo({ top: Math.min(maxScroll(), p.offsetTop - Math.round(prScroll.clientHeight * MARK)), behavior: "smooth" });
+    return p;
+  }));
+  prompterNote("");
+  layout();
+  prScroll.scrollTop = pos = store.get(`pos.${s.id}`, 0) * maxScroll();
+}
+
+/** The prompter view opened: refresh the library (scripts change in Settings). */
+function prompterShown() {
+  layout();
+  loadScripts();
+}
+
+prSel.onchange = () => loadScript(prSel.value);
+$("#pr-play").onclick = () => setPlaying(!playing);
+$("#pr-slower").onclick = () => setPace(-10);
+$("#pr-faster").onclick = () => setPace(10);
+$("#pr-smaller").onclick = () => setFont(-2);
+$("#pr-bigger").onclick = () => setFont(2);
+$("#pr-top").onclick = () => prScroll.scrollTo({ top: 0, behavior: "smooth" });
+
+listen("overlay:prompter", async (/** @type {any} */ e) => {
+  const { cmd, id } = e.payload;
+  if (snap?.collapsed) await act({ kind: "collapse", on: false });
+  if (cmd === "open") {
+    scriptId = id;
+    if (view !== "prompter") showView("prompter");
+    else loadScripts();
+    return;
+  }
+  if (view !== "prompter") {
+    // First press shows the prompter; the next one plays.
+    if (cmd === "toggle") showView("prompter");
+    return;
+  }
+  switch (cmd) {
+    case "toggle": return setPlaying(!playing);
+    case "back": return nudge(-3);
+    case "forward": return nudge(3);
+    case "slower": return setPace(-10);
+    case "faster": return setPace(10);
+  }
+});
+
 async function sync() {
   const s = await act({ kind: "sync" });
+  // The prompter may have asked before the capture self-test finished (first show): try again.
+  if (s?.live && view === "prompter" && !prText.childElementCount) loadScripts();
   // Lists and status arrive as mirrored messages, only while the overlay is live.
   if (s?.running && s.live) {
     command({ action: "agent.sync" });

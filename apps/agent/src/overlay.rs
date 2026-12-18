@@ -77,6 +77,40 @@ pub enum Action {
     Hide,
     /// The overlay's controls state ([`Snapshot`]).
     Sync,
+    /// CR-28: the teleprompter library ([`Reply::Scripts`]). Read-only.
+    Scripts,
+    /// CR-28: one script's text ([`Reply::Script`]). Read-only; only while the overlay is live
+    /// (proven hidden from capture), like answers.
+    Script {
+        id: String,
+    },
+    /// CR-28: the prompter came on screen (`on`) or left it: its arrow hotkeys follow.
+    Prompter {
+        on: bool,
+    },
+}
+
+/// What `overlay_action` returns. Untagged: the page tells them apart by the action it sent.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum Reply {
+    Snapshot(Box<Snapshot>),
+    Scripts { scripts: Vec<ScriptRef> },
+    Script(ScriptText),
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ScriptRef {
+    pub id: String,
+    pub title: String,
+    pub words: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ScriptText {
+    pub id: String,
+    pub title: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -222,6 +256,8 @@ pub struct OverlayCtl {
     pub display: Arc<DisplayState>,
     visible: AtomicBool,
     collapsed: AtomicBool,
+    /// CR-28: the prompter view is on screen in the overlay (its arrow hotkeys are wanted).
+    prompter: AtomicBool,
     selftest: Mutex<SelfTest>,
     /// Last style applied (opacity is restored from it after the probe).
     style: Mutex<Overlay>,
@@ -240,6 +276,7 @@ impl OverlayCtl {
             display,
             visible: AtomicBool::new(false),
             collapsed: AtomicBool::new(false),
+            prompter: AtomicBool::new(false),
             selftest: Mutex::new(SelfTest::Pending),
             style: Mutex::new(style),
         }
@@ -251,6 +288,19 @@ impl OverlayCtl {
 
     pub fn set_collapsed(&self, on: bool) {
         self.collapsed.store(on, Ordering::SeqCst);
+    }
+
+    pub fn set_prompter(&self, on: bool) {
+        self.prompter.store(on, Ordering::SeqCst);
+    }
+
+    /// The prompter's arrow hotkeys apply: it is the open view of a visible, expanded overlay.
+    pub fn prompter_keys_wanted(&self) -> bool {
+        self.prompter.load(Ordering::SeqCst) && self.visible.load(Ordering::SeqCst) && !self.is_collapsed()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible.load(Ordering::SeqCst)
     }
 
     pub fn style(&self) -> Overlay {
@@ -717,6 +767,37 @@ mod tests {
         assert!(matches!(a, Action::Size { size: SizePreset::Xl }));
         assert!(serde_json::from_str::<Action>(r#"{"kind":"set_secret","key":"x"}"#).is_err());
         assert!(serde_json::from_str::<Action>(r#"{"kind":"keyboard","on":true,"extra":1}"#).is_err());
+        let a: Action = serde_json::from_str(r#"{"kind":"script","id":"abc"}"#).unwrap();
+        assert!(matches!(a, Action::Script { id } if id == "abc"));
+        // Scripts are read-only from the overlay: no edit or delete kinds exist.
+        for kind in ["script_add", "script_update", "script_delete", "import_script_media"] {
+            assert!(serde_json::from_str::<Action>(&format!(r#"{{"kind":"{kind}","id":"x"}}"#)).is_err(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn replies_serialize_flat() {
+        let r = Reply::Scripts { scripts: vec![ScriptRef { id: "a".into(), title: "T".into(), words: 3 }] };
+        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"scripts":[{"id":"a","title":"T","words":3}]}"#);
+        let r = Reply::Script(ScriptText { id: "a".into(), title: "T".into(), body: "b".into() });
+        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"id":"a","title":"T","body":"b"}"#);
+    }
+
+    #[test]
+    fn prompter_keys_only_while_it_is_on_screen() {
+        let ctl = OverlayCtl::new(
+            Arc::new(DisplayState::new(ssc_core::config::DisplayTarget::default())),
+            Overlay::default(),
+        );
+        ctl.set_prompter(true);
+        assert!(!ctl.prompter_keys_wanted(), "overlay hidden");
+        ctl.visible.store(true, Ordering::SeqCst);
+        assert!(ctl.prompter_keys_wanted());
+        ctl.set_collapsed(true);
+        assert!(!ctl.prompter_keys_wanted(), "collapsed to its bar");
+        ctl.set_collapsed(false);
+        ctl.set_prompter(false);
+        assert!(!ctl.prompter_keys_wanted(), "another view open");
     }
 
     #[test]

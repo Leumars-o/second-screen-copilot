@@ -45,9 +45,21 @@ const COMMANDS: &[&str] = &[
     "toggle_overlay",
     // CR-27 (reviewed): the overlay page's only command. A tagged action enum (unknown kinds
     // rejected); phone commands pass `overlay::allowed` (no deletes or edits) and the same
-    // handler as the phone's. Returns controls state: profile ids/names, flags, numbers. Refuses
+    // handler as the phone's. Returns controls state (profile ids/names, flags, numbers) and, read-only,
+    // the script library and a script's text (only while the overlay is live). Refuses
     // any window but the overlay.
     "overlay_action",
+    // CR-28 teleprompter library (settings window): script titles and text the user saved.
+    // import_script_media opens a native file picker from Rust and reads only the file the user
+    // picks; the page never passes a path.
+    "list_scripts",
+    "get_script",
+    "add_script_text",
+    "add_script_file",
+    "import_script_media",
+    "update_script",
+    "delete_script",
+    "prompter_open",
 ];
 
 fn handler_list(app: &str) -> Vec<String> {

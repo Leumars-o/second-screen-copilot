@@ -31,6 +31,14 @@
     "allow-permission-checklist",
     "allow-request-permission",
     "allow-set-overlay",
-    "allow-toggle-overlay"
+    "allow-toggle-overlay",
+    "allow-list-scripts",
+    "allow-get-script",
+    "allow-add-script-text",
+    "allow-add-script-file",
+    "allow-import-script-media",
+    "allow-update-script",
+    "allow-delete-script",
+    "allow-prompter-open"
   ]
 }

@@ -98,3 +98,21 @@ body.collapsed #bar { border-bottom: none; }
 #ask-text { flex: 1; min-width: 0; background: #00000040; border: 1px solid var(--line); border-radius: 8px; padding: 5px 9px; font-size: 12px; outline: none; user-select: text; -webkit-user-select: text; }
 #ask-text:focus { border-color: #3b82f699; }
 .send { flex: none; width: 28px; border-radius: 8px; border: none; background: var(--accent); color: #fff; font-size: 14px; }
+
+/* CR-28 prompter: the script scrolls under a fixed reading line (30% down). Lines fade out
+   towards the edges so the eye stays on the line. Click a paragraph to bring it to the line. */
+#prompter { overflow: hidden; padding: 0; gap: 0; }
+.pr-bar { flex: none; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+#pr-script { flex: 1; min-width: 0; background: #ffffff0f; border: 1px solid var(--line); border-radius: 6px; font-size: 11px; padding: 1px 4px; }
+#pr-play { width: 30px; text-align: center; }
+#pr-play.on { background: #3b82f633; border-color: #3b82f666; }
+#pr-speed { font-size: 10.5px; color: var(--muted); min-width: 46px; text-align: center; align-self: center; }
+#pr-wrap { flex: 1; min-height: 0; position: relative; }
+#pr-scroll { position: absolute; inset: 0; overflow-y: auto; scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12%, #000 80%, transparent 100%); }
+#pr-scroll::-webkit-scrollbar { display: none; }
+#pr-text { position: relative; padding: 0 16px 0 22px; font-size: var(--pfs, 28px); line-height: 1.4; font-weight: 500; }
+#pr-text p { margin: 0 0 .8em; white-space: pre-wrap; }
+#pr-marker { position: absolute; left: 0; right: 0; height: 0; border-top: 1px solid #3b82f640; pointer-events: none; }
+#pr-marker::before { content: ""; position: absolute; left: 4px; top: -6px; border: 6px solid transparent; border-left: 9px solid var(--accent); }
+#pr-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px; color: var(--muted); font-size: 12px; line-height: 1.6; }

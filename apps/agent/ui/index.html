@@ -111,6 +111,23 @@
     </section>
 
     <section>
+      <h2>Teleprompter</h2>
+      <p class="muted">Scripts for the prompter in the overlay. Open one there (or press <span id="pr-hotkey"></span>), scroll it with the mouse wheel or let it scroll at your speaking pace. <span id="pr-keys"></span></p>
+      <form id="script-add" class="grid">
+        <label>Title (optional) <input name="title" maxlength="200"></label>
+        <label class="wide">Script <textarea name="text" rows="4" placeholder="Paste or type your script. Blank lines separate paragraphs." required></textarea></label>
+        <button type="submit">Save script</button>
+      </form>
+      <div class="row">
+        <label class="file">Document <input type="file" id="script-file" accept=".pdf,.docx,.md,.txt" multiple></label>
+        <button type="button" id="script-media" class="secondary">Import audio or video…</button>
+        <span id="script-status" class="muted"></span>
+      </div>
+      <p class="muted small">Audio and video (mp3, m4a, wav, aiff, mp4, mov) are transcribed on this Mac with the local speech model; only the text is kept.</p>
+      <ul id="scripts" class="list"></ul>
+    </section>
+
+    <section>
       <h2>API keys</h2>
       <p class="muted">Stored in the macOS Keychain. They never go to the phone or the relay. Leave empty and save to remove.</p>
       <div id="keys" class="keys"></div>

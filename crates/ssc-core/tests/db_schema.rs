@@ -8,9 +8,9 @@ fn read(name: &str) -> String {
     std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/db").join(name)).unwrap()
 }
 
-/// 0001 + 0003.
+/// 0001 + 0003 + 0004.
 fn migration() -> String {
-    format!("{}\n{}", read("0001_init.sql"), read("0003_instructions.sql"))
+    format!("{}\n{}\n{}", read("0001_init.sql"), read("0003_instructions.sql"), read("0004_scripts.sql"))
 }
 
 /// CR-24: the only columns allowed to hold image bytes.
@@ -36,6 +36,7 @@ fn migration_applies_and_has_expected_tables() {
             "pending_contact_suggestions",
             "profiles",
             "schema_version",
+            "scripts",
             "session_items",
             "sessions",
             "transcripts",
@@ -70,7 +71,7 @@ fn image_columns_hold_only_screen_instructions() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(&migration()).unwrap();
     let v: i64 = db.query_row("SELECT version FROM schema_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, 3);
+    assert_eq!(v, 4);
     db.execute(
         "INSERT INTO instructions (id, kind, title, mime, image, created_at, updated_at) VALUES ('a', 'screen', 't', 'image/jpeg', x'ffd8', 1, 1)",
         [],

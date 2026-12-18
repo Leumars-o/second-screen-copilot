@@ -7,9 +7,10 @@ use std::sync::Once;
 const MIGRATION_0001: &str = include_str!("../../../contracts/db/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../../contracts/db/0002_vec.sql");
 const MIGRATION_0003: &str = include_str!("../../../contracts/db/0003_instructions.sql");
+const MIGRATION_0004: &str = include_str!("../../../contracts/db/0004_scripts.sql");
 
 /// Schema version after all migrations in `contracts/db/` are applied.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub(crate) fn db_err(e: rusqlite::Error) -> SscError {
     SscError::Other(anyhow::Error::new(e))
@@ -77,7 +78,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     if v > SCHEMA_VERSION {
         return Err(SscError::Invalid(format!("database schema v{v} is newer than this build (v{SCHEMA_VERSION})")));
     }
-    for (target, sql) in [(1, MIGRATION_0001), (2, MIGRATION_0002), (3, MIGRATION_0003)] {
+    for (target, sql) in [(1, MIGRATION_0001), (2, MIGRATION_0002), (3, MIGRATION_0003), (4, MIGRATION_0004)] {
         if v < target {
             // execute_batch inside an explicit transaction: a failed migration leaves nothing behind.
             conn.execute_batch(&format!("BEGIN;\n{sql}\nCOMMIT;")).map_err(|e| {
@@ -100,11 +101,11 @@ mod tests {
         let path = dir.join("m.sqlite");
         {
             let c = open(Some(&path)).unwrap();
-            assert_eq!(current_version(&c).unwrap(), 3);
+            assert_eq!(current_version(&c).unwrap(), 4);
         }
         // Reopen: no re-application (would fail on CREATE TABLE).
         let c = open(Some(&path)).unwrap();
-        assert_eq!(current_version(&c).unwrap(), 3);
+        assert_eq!(current_version(&c).unwrap(), 4);
         let fk: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
         assert_eq!(fk, 1);
         let vec_version: String = c.query_row("SELECT vec_version()", [], |r| r.get(0)).unwrap();

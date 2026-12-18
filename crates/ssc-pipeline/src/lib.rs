@@ -28,6 +28,7 @@ pub mod echo;
 pub mod instructions;
 pub mod limits;
 pub mod loopback_phone;
+pub mod media;
 pub mod pipeline;
 pub mod postcall;
 pub mod replay;

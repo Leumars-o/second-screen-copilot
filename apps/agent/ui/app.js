@@ -64,9 +64,11 @@ async function refreshState() {
     ? `Speech-to-text: ${state.stt || "none"} · screen reader: ${state.screen_available ? "on" : "unavailable"}`
     : "";
   const h = state.config.hotkeys;
-  $("#hotkeys").textContent = `Hotkeys: capture ${h.capture_toggle} · answer now ${h.answer_now} · answer from screen ${h.screen_answer} · save screen as instruction ${h.screen_instruction} · add screen to stack ${h.screen_stack_add} · overlay ${h.overlay_toggle} · hide tray ${h.tray_toggle}`;
+  $("#hotkeys").textContent = `Hotkeys: capture ${h.capture_toggle} · answer now ${h.answer_now} · answer from screen ${h.screen_answer} · save screen as instruction ${h.screen_instruction} · add screen to stack ${h.screen_stack_add} · overlay ${h.overlay_toggle} · prompter ${h.prompter_play} · hide tray ${h.tray_toggle}`;
   $("#overlay-hotkey").textContent = `${h.overlay_toggle} shows or hides it.`;
   renderOverlayStatus();
+  $("#pr-hotkey").textContent = h.prompter_play;
+  $("#pr-keys").textContent = `While it's open: ${h.prompter_play} play/pause, ${h.prompter_back} / ${h.prompter_forward} back/forward, ${h.prompter_slower} / ${h.prompter_faster} slower/faster.`;
   $("#instr-hotkey").textContent = `${h.screen_instruction} saves the focused window as an instruction and turns it on.`;
   $("#phone-info").textContent = state.phone ? `Paired: ${state.phone} — ${state.link ?? ""}` : "No phone paired.";
   $("#lan-tls").textContent = lanTlsText(state.lan_tls);
@@ -324,6 +326,94 @@ function instructionRow(/** @type {any} */ i) {
   return li;
 }
 
+// ---------- CR-28: teleprompter scripts ----------
+
+const SOURCE_LABEL = /** @type {Record<string, string>} */ ({ typed: "typed", file: "document", media: "transcribed" });
+let editingScript = /** @type {string | null} */ (null);
+
+/** Minutes at a speaking pace of 140 words a minute. */
+const readTime = (/** @type {number} */ words) => `${Math.max(1, Math.round(words / 140))} min`;
+
+async function renderScripts(force = false) {
+  if (!state?.running) return;
+  if (editingScript && !force) return;
+  const list = await invoke("list_scripts");
+  const ul = $("#scripts");
+  if (!list.length) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "No scripts yet.";
+    ul.replaceChildren(li);
+    return;
+  }
+  ul.replaceChildren(...list.map((/** @type {any} */ s) => scriptRow(s)));
+}
+
+function scriptRow(/** @type {any} */ s) {
+  const li = document.createElement("li");
+  li.className = "instr";
+  const text = document.createElement("div");
+  text.className = "text";
+  const title = document.createElement("strong");
+  title.textContent = s.title;
+  const meta = document.createElement("span");
+  meta.className = "muted";
+  const from = s.source_name ? ` · ${s.source_name}` : "";
+  meta.textContent = `${SOURCE_LABEL[s.source] ?? s.source}${from} · ${s.words} words · ~${readTime(s.words)}`;
+  text.append(title, meta);
+
+  const open = document.createElement("button");
+  open.textContent = "Open in overlay";
+  open.onclick = () => call("prompter_open", { id: s.id }).catch(() => {});
+
+  const edit = document.createElement("button");
+  edit.className = "secondary";
+  edit.textContent = "Edit";
+  edit.onclick = async () => {
+    const full = await call("get_script", { id: s.id }).catch(() => null);
+    if (!full) return;
+    editingScript = s.id;
+    const box = document.createElement("div");
+    box.className = "edit";
+    const t = document.createElement("input");
+    t.value = full.title;
+    t.maxLength = 200;
+    const b = document.createElement("textarea");
+    b.value = full.body;
+    b.rows = 14;
+    const row = document.createElement("div");
+    row.className = "row";
+    const save = document.createElement("button");
+    save.textContent = "Save";
+    save.onclick = async () => {
+      await call("update_script", { id: s.id, title: t.value, body: b.value }).catch(() => {});
+      editingScript = null;
+      await renderScripts(true);
+    };
+    const cancel = document.createElement("button");
+    cancel.className = "secondary";
+    cancel.textContent = "Cancel";
+    cancel.onclick = async () => {
+      editingScript = null;
+      await renderScripts(true);
+    };
+    row.append(save, cancel);
+    box.append(t, b, row);
+    li.replaceChildren(box);
+  };
+
+  const del = document.createElement("button");
+  del.className = "danger";
+  del.textContent = "Delete";
+  del.onclick = async () => {
+    if (!confirm(`Delete "${s.title}"?`)) return;
+    await call("delete_script", { id: s.id }).catch(() => {});
+    await renderScripts(true);
+  };
+  li.append(text, open, edit, del);
+  return li;
+}
+
 async function renderAbout() {
   if (!state?.running) return;
   const a = await invoke("get_about_me");
@@ -360,6 +450,7 @@ async function refreshAll() {
 async function loadData() {
   await renderProfiles();
   await renderInstructions(true);
+  await renderScripts(true);
   await renderAbout();
 }
 
@@ -437,6 +528,42 @@ $("#instr-file").onchange = async (e) => {
   input.value = "";
   await renderInstructions(true);
 };
+form("#script-add").onsubmit = async (e) => {
+  e.preventDefault();
+  const f = form("#script-add");
+  const text = String(getField(f, "text")).trim();
+  if (!text) return;
+  await call("add_script_text", { title: String(getField(f, "title")).trim() || null, text });
+  f.reset();
+  await renderScripts(true);
+};
+$("#script-file").onchange = async (e) => {
+  const input = /** @type {HTMLInputElement} */ (e.target);
+  for (const file of Array.from(input.files ?? [])) {
+    $("#script-status").textContent = `Reading ${file.name}…`;
+    const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+    const s = await call("add_script_file", { name: file.name, bytes }).catch(() => null);
+    $("#script-status").textContent = s ? `${file.name}: ${s.words} words` : "";
+  }
+  input.value = "";
+  await renderScripts(true);
+};
+const mediaBtn = /** @type {HTMLButtonElement} */ ($("#script-media"));
+mediaBtn.onclick = async () => {
+  mediaBtn.disabled = true;
+  try {
+    const s = await call("import_script_media").catch(() => null);
+    $("#script-status").textContent = s ? `${s.source_name}: ${s.words} words transcribed` : "";
+  } finally {
+    mediaBtn.disabled = false;
+  }
+  await renderScripts(true);
+};
+// @ts-ignore - injected by Tauri (app.withGlobalTauri)
+window.__TAURI__.event.listen("script:progress", (/** @type {any} */ e) => {
+  const { name, pct } = e.payload;
+  $("#script-status").textContent = pct >= 100 ? `${name}: saving…` : `Transcribing ${name}… ${pct}%`;
+});
 form("#display").onchange = () => saveDisplay().catch(() => {});
 form("#display").onsubmit = (e) => e.preventDefault();
 $("#overlay-toggle").onclick = async () => {

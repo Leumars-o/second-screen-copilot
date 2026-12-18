@@ -270,19 +270,16 @@ async fn set_overlay(app: AppHandle, st: State<'_, AppState>, overlay: Overlay) 
 
 #[tauri::command]
 async fn toggle_overlay(app: AppHandle) -> Res<bool> {
-    Ok(overlay::toggle(&app))
+    Ok(toggle_overlay_visible(&app))
 }
 
 /// CR-27: the overlay page's only command. Callable from the overlay window only (its
 /// capability grants nothing else, and the label is checked here too). Phone commands go through
 /// the allowlist in [`overlay::allowed`] and then the same handler as the phone's.
 #[tauri::command]
-async fn overlay_action(
-    app: AppHandle,
-    window: tauri::Window,
-    action: overlay::Action,
-) -> Res<Option<overlay::Snapshot>> {
+async fn overlay_action(app: AppHandle, window: tauri::Window, action: overlay::Action) -> Res<Option<overlay::Reply>> {
     use overlay::Action as A;
+    let snap = |s: overlay::Snapshot| Ok(Some(overlay::Reply::Snapshot(Box::new(s))));
     if window.label() != overlay::LABEL {
         return Err("overlay window only".into());
     }
@@ -299,7 +296,7 @@ async fn overlay_action(
         A::Listen { profile } => {
             // Starts capture (with the profile, if one is picked) or stops it.
             toggle_capture_inner(&app, profile.filter(|p| !p.is_empty())).await?;
-            Ok(Some(overlay_snapshot(&app).await))
+            snap(overlay_snapshot(&app).await)
         }
         A::AnswerNow => {
             st.system.get().and_then(|s| s.pipeline.answer_now());
@@ -315,7 +312,7 @@ async fn overlay_action(
                 o.width = w;
                 o.height = h;
             })?;
-            Ok(Some(overlay_snapshot(&app).await))
+            snap(overlay_snapshot(&app).await)
         }
         A::Opacity { opacity } => {
             update_overlay_style(&app, |o| o.opacity = opacity)?;
@@ -323,19 +320,46 @@ async fn overlay_action(
         }
         A::ShowMine { on } => {
             update_overlay_style(&app, |o| o.show_my_transcript = on)?;
-            Ok(Some(overlay_snapshot(&app).await))
+            snap(overlay_snapshot(&app).await)
         }
         A::Collapse { on } => {
             let ctl = app.state::<overlay::OverlayCtl>();
             ctl.set_collapsed(on);
             overlay::apply_style(&app, &ctl.style());
-            Ok(Some(overlay_snapshot(&app).await))
+            refresh_prompter_keys(&app);
+            snap(overlay_snapshot(&app).await)
         }
         A::Hide => {
-            overlay::set_visible(&app, false);
+            set_overlay_visible(&app, false);
             Ok(None)
         }
-        A::Sync => Ok(Some(overlay_snapshot(&app).await)),
+        A::Sync => snap(overlay_snapshot(&app).await),
+        A::Scripts => {
+            let list = memory(&st).await?.scripts().map_err(err)?;
+            let scripts = list
+                .into_iter()
+                .map(|s| overlay::ScriptRef { id: s.id.to_string(), title: s.title, words: s.words })
+                .collect();
+            Ok(Some(overlay::Reply::Scripts { scripts }))
+        }
+        A::Script { id } => {
+            // Same rule as answers: script text is shown only on an overlay proven hidden from
+            // screen capture.
+            if !st.display.overlay_live() {
+                return Err("The prompter needs the overlay to be hidden from screen sharing (see the notice).".into());
+            }
+            let s = memory(&st).await?.script(parse_id(&id)?).map_err(err)?.ok_or("script not found")?;
+            Ok(Some(overlay::Reply::Script(overlay::ScriptText {
+                id: s.summary.id.to_string(),
+                title: s.summary.title,
+                body: s.body,
+            })))
+        }
+        A::Prompter { on } => {
+            app.state::<overlay::OverlayCtl>().set_prompter(on);
+            refresh_prompter_keys(&app);
+            Ok(None)
+        }
     }
 }
 
@@ -551,6 +575,137 @@ async fn delete_instruction(st: State<'_, AppState>, id: String) -> Res<()> {
     pipeline(&st).await?.delete_instruction(parse_id(&id)?).await.map_err(err)
 }
 
+// ---------- CR-28: teleprompter scripts ----------
+
+#[derive(Serialize)]
+struct ScriptView {
+    id: String,
+    title: String,
+    source: &'static str,
+    source_name: Option<String>,
+    words: usize,
+    updated_at: u64,
+}
+
+fn script_view(s: ssc_memory::scripts::ScriptSummary) -> ScriptView {
+    ScriptView {
+        id: s.id.to_string(),
+        title: s.title,
+        source: s.source.as_str(),
+        source_name: s.source_name,
+        words: s.words,
+        updated_at: s.updated_at,
+    }
+}
+
+#[derive(Serialize)]
+struct ScriptFull {
+    #[serde(flatten)]
+    view: ScriptView,
+    body: String,
+}
+
+#[tauri::command]
+async fn list_scripts(st: State<'_, AppState>) -> Res<Vec<ScriptView>> {
+    Ok(memory(&st).await?.scripts().map_err(err)?.into_iter().map(script_view).collect())
+}
+
+#[tauri::command]
+async fn get_script(st: State<'_, AppState>, id: String) -> Res<ScriptFull> {
+    let s = memory(&st).await?.script(parse_id(&id)?).map_err(err)?.ok_or("script not found")?;
+    Ok(ScriptFull { view: script_view(s.summary), body: s.body })
+}
+
+#[tauri::command]
+async fn add_script_text(st: State<'_, AppState>, title: Option<String>, text: String) -> Res<ScriptView> {
+    use ssc_memory::scripts::ScriptSource;
+    let s =
+        memory(&st).await?.add_script(ScriptSource::Typed, None, title.as_deref().unwrap_or(""), &text).map_err(err)?;
+    Ok(script_view(s.summary))
+}
+
+#[tauri::command]
+async fn add_script_file(st: State<'_, AppState>, name: String, bytes: Vec<u8>) -> Res<ScriptView> {
+    let m = memory(&st).await?;
+    // PDF extraction can take a moment on a big file.
+    let s = tauri::async_runtime::spawn_blocking(move || m.add_script_file(&name, &bytes))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    Ok(script_view(s.summary))
+}
+
+/// One recording is transcribed at a time.
+static IMPORTING_MEDIA: AtomicBool = AtomicBool::new(false);
+
+/// Picks an audio or video file (native dialog), transcribes it on this Mac and saves the text
+/// as a script. `None` when the picker was cancelled. Progress goes to the settings window as
+/// `script:progress` ({ name, pct }).
+#[tauri::command]
+async fn import_script_media(app: AppHandle) -> Res<Option<ScriptView>> {
+    use ssc_memory::scripts::{ScriptSource, title_from_file};
+    use tauri_plugin_dialog::DialogExt;
+    let st = app.state::<AppState>();
+    let m = memory(&st).await?;
+    if st.system.get().is_some_and(|s| s.pipeline.is_capturing()) {
+        return Err("Stop listening first: transcribing a recording would slow down live transcription.".into());
+    }
+    if IMPORTING_MEDIA.swap(true, Ordering::SeqCst) {
+        return Err("A recording is being transcribed already.".into());
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            IMPORTING_MEDIA.store(false, Ordering::SeqCst);
+        }
+    }
+    let _done = Done;
+    let picker = app
+        .dialog()
+        .file()
+        .set_title("Import a recording as a script")
+        .add_filter("Audio or video", ssc_pipeline::media::EXTENSIONS);
+    let picked = tauri::async_runtime::spawn_blocking(move || picker.blocking_pick_file()).await.map_err(err)?;
+    let Some(picked) = picked else { return Ok(None) };
+    let path = picked.into_path().map_err(err)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let (app2, name2) = (app.clone(), name.clone());
+    let progress = move |pct: i32| {
+        let _ =
+            tauri::Emitter::emit_to(&app2, "main", "script:progress", serde_json::json!({ "name": name2, "pct": pct }));
+    };
+    progress(0);
+    let started = std::time::Instant::now();
+    let text = tauri::async_runtime::spawn_blocking(move || ssc_pipeline::media::transcribe_file(&path, progress))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    ssc_core::logbus::info("ssc-agent", format!("transcribed {name} in {:.1}s", started.elapsed().as_secs_f64()));
+    let s = m.add_script(ScriptSource::Media, Some(&name), &title_from_file(&name), &text).map_err(err)?;
+    Ok(Some(script_view(s.summary)))
+}
+
+#[tauri::command]
+async fn update_script(st: State<'_, AppState>, id: String, title: String, body: String) -> Res<ScriptView> {
+    Ok(script_view(memory(&st).await?.update_script(parse_id(&id)?, &title, &body).map_err(err)?.summary))
+}
+
+#[tauri::command]
+async fn delete_script(st: State<'_, AppState>, id: String) -> Res<()> {
+    memory(&st).await?.delete_script(parse_id(&id)?).map_err(err)
+}
+
+/// Opens a script in the overlay's prompter (showing the overlay).
+#[tauri::command]
+async fn prompter_open(app: AppHandle, id: String) -> Res<()> {
+    parse_id(&id)?;
+    if !app.state::<overlay::OverlayCtl>().is_visible() {
+        set_overlay_visible(&app, true);
+    }
+    prompter_emit(&app, serde_json::json!({ "cmd": "open", "id": id }));
+    Ok(())
+}
+
 async fn toggle_capture_inner(app: &AppHandle, profile: Option<String>) -> Res<bool> {
     let st = app.state::<AppState>();
     let s = st.system.get().ok_or("agent not running")?;
@@ -680,7 +835,19 @@ fn on_hotkey(app: &AppHandle, action: Hotkey) {
             }
             Hotkey::Tray => toggle_tray(&app),
             Hotkey::Overlay => {
-                overlay::toggle(&app);
+                toggle_overlay_visible(&app);
+            }
+            Hotkey::PrompterPlay => {
+                // Play shows the overlay if it is hidden; the page opens the prompter view.
+                if !app.state::<overlay::OverlayCtl>().is_visible() {
+                    set_overlay_visible(&app, true);
+                }
+                prompter_emit(&app, serde_json::json!({ "cmd": "toggle" }));
+            }
+            k @ (Hotkey::PrompterBack | Hotkey::PrompterForward | Hotkey::PrompterSlower | Hotkey::PrompterFaster) => {
+                if let Some(cmd) = k.prompter_cmd() {
+                    prompter_emit(&app, serde_json::json!({ "cmd": cmd }));
+                }
             }
         }
     });
@@ -699,6 +866,93 @@ enum Hotkey {
     Tray,
     /// CR-26: show / hide the on-screen overlay.
     Overlay,
+    /// CR-28: teleprompter. Play is always registered; the rest only while the prompter is on
+    /// screen ([`refresh_prompter_keys`]).
+    PrompterPlay,
+    PrompterBack,
+    PrompterForward,
+    PrompterSlower,
+    PrompterFaster,
+}
+
+impl Hotkey {
+    /// The prompter's page command for this key.
+    fn prompter_cmd(self) -> Option<&'static str> {
+        Some(match self {
+            Self::PrompterPlay => "toggle",
+            Self::PrompterBack => "back",
+            Self::PrompterForward => "forward",
+            Self::PrompterSlower => "slower",
+            Self::PrompterFaster => "faster",
+            _ => return None,
+        })
+    }
+
+    fn is_prompter_arrow(self) -> bool {
+        matches!(self, Self::PrompterBack | Self::PrompterForward | Self::PrompterSlower | Self::PrompterFaster)
+    }
+}
+
+/// The registered global hotkeys (the shortcut handler looks presses up here).
+struct HotkeyTable(Arc<Mutex<Vec<(Shortcut, Hotkey)>>>);
+
+/// CR-28: registers the prompter's arrow keys while it is on screen, and gives them back to
+/// other apps as soon as it isn't (another view, overlay hidden or collapsed).
+fn refresh_prompter_keys(app: &AppHandle) {
+    // One refresh at a time (register/unregister happen outside the table lock: the shortcut
+    // handler takes that lock on every press, and registering may wait on the main thread).
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let _one = SERIAL.lock().unwrap();
+    let wanted = app.state::<overlay::OverlayCtl>().prompter_keys_wanted();
+    let table = app.state::<HotkeyTable>().0.clone();
+    let registered: Vec<Shortcut> =
+        table.lock().unwrap().iter().filter(|(_, a)| a.is_prompter_arrow()).map(|(s, _)| *s).collect();
+    if wanted != registered.is_empty() {
+        return;
+    }
+    if wanted {
+        let h = app.state::<AppState>().cfg.lock().unwrap().hotkeys.clone();
+        let mut added = Vec::new();
+        for (spec, action) in [
+            (&h.prompter_back, Hotkey::PrompterBack),
+            (&h.prompter_forward, Hotkey::PrompterForward),
+            (&h.prompter_slower, Hotkey::PrompterSlower),
+            (&h.prompter_faster, Hotkey::PrompterFaster),
+        ] {
+            match spec.parse::<Shortcut>() {
+                Ok(s) => match app.global_shortcut().register(s) {
+                    Ok(()) => added.push((s, action)),
+                    Err(e) => {
+                        ssc_core::logbus::warn("ssc-agent", format!("hotkey {spec} could not be registered: {e}"))
+                    }
+                },
+                Err(e) => ssc_core::logbus::error("ssc-agent", format!("hotkey {spec} invalid: {e}")),
+            }
+        }
+        table.lock().unwrap().extend(added);
+    } else {
+        table.lock().unwrap().retain(|(_, a)| !a.is_prompter_arrow());
+        for s in registered {
+            let _ = app.global_shortcut().unregister(s);
+        }
+    }
+}
+
+/// Shows or hides the overlay; the prompter's keys follow.
+fn set_overlay_visible(app: &AppHandle, show: bool) {
+    overlay::set_visible(app, show);
+    refresh_prompter_keys(app);
+}
+
+fn toggle_overlay_visible(app: &AppHandle) -> bool {
+    let shown = overlay::toggle(app);
+    refresh_prompter_keys(app);
+    shown
+}
+
+/// Sends a prompter command to the overlay page.
+fn prompter_emit(app: &AppHandle, payload: serde_json::Value) {
+    let _ = tauri::Emitter::emit_to(app, overlay::LABEL, "overlay:prompter", payload);
 }
 
 fn register_hotkeys(app: &AppHandle, cfg: &Config) -> Vec<(Shortcut, Hotkey)> {
@@ -711,6 +965,7 @@ fn register_hotkeys(app: &AppHandle, cfg: &Config) -> Vec<(Shortcut, Hotkey)> {
         (&cfg.hotkeys.screen_stack_add, Hotkey::StackAdd),
         (&cfg.hotkeys.tray_toggle, Hotkey::Tray),
         (&cfg.hotkeys.overlay_toggle, Hotkey::Overlay),
+        (&cfg.hotkeys.prompter_play, Hotkey::PrompterPlay),
     ] {
         match spec.parse::<Shortcut>() {
             Ok(s) => match app.global_shortcut().register(s) {
@@ -750,6 +1005,8 @@ pub fn run() {
     // CR-26: NSPanel support for the overlay.
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_nspanel::init());
+    // CR-28: the media-import file picker (used from Rust only; no page permission).
+    let builder = builder.plugin(tauri_plugin_dialog::init());
     builder
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -766,6 +1023,7 @@ pub fn run() {
         )
         .manage(state)
         .manage(overlay_ctl)
+        .manage(HotkeyTable(hotkeys.clone()))
         .invoke_handler(tauri::generate_handler![
             get_state,
             save_config,
@@ -792,7 +1050,15 @@ pub fn run() {
             request_permission,
             set_overlay,
             toggle_overlay,
-            overlay_action
+            overlay_action,
+            list_scripts,
+            get_script,
+            add_script_text,
+            add_script_file,
+            import_script_media,
+            update_script,
+            delete_script,
+            prompter_open
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -850,7 +1116,7 @@ pub fn run() {
                         });
                     }
                     if cfg.overlay.answers_to.includes_overlay() {
-                        overlay::set_visible(app.handle(), true);
+                        set_overlay_visible(app.handle(), true);
                     }
                 }
                 Err(e) => ssc_core::logbus::error("ssc-agent", format!("overlay could not be created: {e}")),

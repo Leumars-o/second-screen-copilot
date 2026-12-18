@@ -35,3 +35,7 @@ th, td { text-align: left; padding: 3px 8px; border-bottom: 1px solid #8882; }
 .instr .text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .instr .preview { color: var(--muted); font-size: 12px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: pre-line; }
 .instr .edit { flex: 1; display: grid; gap: 6px; }
+/* CR-28 teleprompter library */
+.small { font-size: 12px; }
+label.file { flex-direction: row; gap: 6px; align-items: center; }
+#scripts .edit textarea { font-size: 13px; line-height: 1.5; }

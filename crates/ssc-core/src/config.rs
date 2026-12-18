@@ -133,6 +133,14 @@ pub struct Hotkeys {
     pub screen_stack_add: String,
     /// CR-26: show / hide the on-screen overlay. Hidden, its answers go to the phone.
     pub overlay_toggle: String,
+    /// CR-28: teleprompter play / pause (shows the overlay's prompter). Always registered.
+    pub prompter_play: String,
+    /// CR-28: scroll back / forward, slower / faster. Registered only while the prompter is
+    /// on screen, so the arrow keys stay yours the rest of the time.
+    pub prompter_back: String,
+    pub prompter_forward: String,
+    pub prompter_slower: String,
+    pub prompter_faster: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -223,6 +231,11 @@ impl Default for Hotkeys {
             screen_instruction: "Alt+Shift+I".into(),
             screen_stack_add: "Alt+Shift+A".into(),
             overlay_toggle: "Alt+Shift+O".into(),
+            prompter_play: "Alt+Shift+P".into(),
+            prompter_back: "Alt+Shift+Up".into(),
+            prompter_forward: "Alt+Shift+Down".into(),
+            prompter_slower: "Alt+Shift+Left".into(),
+            prompter_faster: "Alt+Shift+Right".into(),
         }
     }
 }

@@ -33,6 +33,8 @@ tokio.workspace = true
 uuid.workspace = true
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-global-shortcut = "2"
+# CR-28: native file picker for media imports, called from Rust only (no page permission).
+tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
