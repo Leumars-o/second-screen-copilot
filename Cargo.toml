@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/agent", "bench"]
+# Vendored third-party code: not a member (no workspace lints or fmt), used via [patch].
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -28,3 +30,8 @@ unsafe_code = "warn"
 [workspace.lints.clippy]
 dbg_macro = "deny"
 todo = "warn"
+
+# CR-29: pdf-extract with a small patch exposing each character's font and colour
+# (vendor/pdf-extract/VENDORED.md).
+[patch.crates-io]
+pdf-extract = { path = "vendor/pdf-extract" }

@@ -22,6 +22,7 @@ pub mod ingest;
 mod instructions;
 pub mod items;
 pub mod models;
+pub mod rich;
 pub mod scripts;
 mod session;
 mod store;

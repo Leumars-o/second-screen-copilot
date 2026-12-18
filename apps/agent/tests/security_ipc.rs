@@ -59,6 +59,7 @@ const COMMANDS: &[&str] = &[
     "import_script_media",
     "update_script",
     "delete_script",
+    "set_script_spoken",
     "prompter_open",
 ];
 

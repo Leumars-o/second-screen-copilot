@@ -359,7 +359,7 @@ function scriptRow(/** @type {any} */ s) {
   const meta = document.createElement("span");
   meta.className = "muted";
   const from = s.source_name ? ` · ${s.source_name}` : "";
-  meta.textContent = `${SOURCE_LABEL[s.source] ?? s.source}${from} · ${s.words} words · ~${readTime(s.words)}`;
+  meta.textContent = `${SOURCE_LABEL[s.source] ?? s.source}${from} · ${s.words} words · ~${readTime(s.words)}${s.styled ? " · styled" : ""}`;
   text.append(title, meta);
 
   const open = document.createElement("button");
@@ -381,6 +381,9 @@ function scriptRow(/** @type {any} */ s) {
     const b = document.createElement("textarea");
     b.value = full.body;
     b.rows = 14;
+    const note = document.createElement("span");
+    note.className = "muted small";
+    note.textContent = full.rich ? "Saving an edit keeps the text only: the document's styling is dropped. Import the file again to get it back." : "";
     const row = document.createElement("div");
     row.className = "row";
     const save = document.createElement("button");
@@ -398,9 +401,15 @@ function scriptRow(/** @type {any} */ s) {
       await renderScripts(true);
     };
     row.append(save, cancel);
-    box.append(t, b, row);
+    box.append(t, b, note, row);
     li.replaceChildren(box);
   };
+
+  const styles = document.createElement("button");
+  styles.className = "secondary";
+  styles.textContent = "Styles";
+  styles.hidden = !s.styled;
+  styles.onclick = () => showStyles(li, s);
 
   const del = document.createElement("button");
   del.className = "danger";
@@ -410,8 +419,70 @@ function scriptRow(/** @type {any} */ s) {
     await call("delete_script", { id: s.id }).catch(() => {});
     await renderScripts(true);
   };
-  li.append(text, open, edit, del);
+  li.append(text, open, styles, edit, del);
   return li;
+}
+
+const HEX = /^#[0-9a-f]{6}$/i;
+
+/** CR-29: the styles found in a styled script; the user ticks the ones read aloud. */
+async function showStyles(/** @type {HTMLElement} */ li, /** @type {any} */ s) {
+  const full = await call("get_script", { id: s.id }).catch(() => null);
+  if (!full?.rich) return;
+  editingScript = s.id;
+  const box = document.createElement("div");
+  box.className = "edit";
+  const head = document.createElement("span");
+  head.className = "muted small";
+  head.textContent = "Tick the styles you read aloud. The others (directions, labels, headings) stay on screen, dimmed, and voice-follow won't listen for them.";
+  box.append(head);
+  const spoken = new Set(full.spoken);
+  /** @type {HTMLInputElement[]} */
+  const boxes = [];
+  full.rich.styles.forEach((/** @type {any} */ st, /** @type {number} */ i) => {
+    const row = document.createElement("label");
+    row.className = "check style-row";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = spoken.has(i);
+    cb.dataset.i = String(i);
+    boxes.push(cb);
+    const sw = document.createElement("span");
+    sw.className = "swatch";
+    if (typeof st.color === "string" && HEX.test(st.color)) sw.style.background = st.color;
+    const sample = document.createElement("span");
+    sample.className = "sample";
+    sample.textContent = st.sample || "…";
+    if (st.bold) sample.style.fontWeight = "700";
+    if (st.italic) sample.style.fontStyle = "italic";
+    if (st.mono) sample.style.fontFamily = "ui-monospace, Menlo, monospace";
+    const meta = document.createElement("span");
+    meta.className = "muted small";
+    const kind = [st.bold && "bold", st.italic && "italic", st.mono && "mono"].filter(Boolean).join(" ") || "regular";
+    meta.textContent = `${st.font} ${kind} ${st.size} pt · ${st.words} words`;
+    row.append(cb, sw, sample, meta);
+    box.append(row);
+  });
+  const row = document.createElement("div");
+  row.className = "row";
+  const save = document.createElement("button");
+  save.textContent = "Save";
+  save.onclick = async () => {
+    const styles = boxes.filter((b) => b.checked).map((b) => Number(b.dataset.i));
+    await call("set_script_spoken", { id: s.id, styles }).catch(() => {});
+    editingScript = null;
+    await renderScripts(true);
+  };
+  const cancel = document.createElement("button");
+  cancel.className = "secondary";
+  cancel.textContent = "Cancel";
+  cancel.onclick = async () => {
+    editingScript = null;
+    await renderScripts(true);
+  };
+  row.append(save, cancel);
+  box.append(row);
+  li.replaceChildren(box);
 }
 
 async function renderAbout() {

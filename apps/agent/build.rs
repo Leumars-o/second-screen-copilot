@@ -43,6 +43,7 @@ fn main() {
         "import_script_media",
         "update_script",
         "delete_script",
+        "set_script_spoken",
         "prompter_open",
     ])))
     .expect("tauri build");

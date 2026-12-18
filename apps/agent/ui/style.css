@@ -39,3 +39,6 @@ th, td { text-align: left; padding: 3px 8px; border-bottom: 1px solid #8882; }
 .small { font-size: 12px; }
 label.file { flex-direction: row; gap: 6px; align-items: center; }
 #scripts .edit textarea { font-size: 13px; line-height: 1.5; }
+.style-row { gap: 8px; align-items: center; }
+.style-row .swatch { width: 12px; height: 12px; border-radius: 3px; border: 1px solid #8886; flex: none; background: var(--fg); }
+.style-row .sample { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

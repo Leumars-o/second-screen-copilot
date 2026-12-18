@@ -111,6 +111,10 @@ pub struct ScriptText {
     pub id: String,
     pub title: String,
     pub body: String,
+    /// CR-29: the document's styling (validated when read from the database).
+    pub rich: Option<ssc_memory::rich::RichDoc>,
+    /// Style indices read aloud; the page dims the others.
+    pub spoken: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -779,8 +783,14 @@ mod tests {
     fn replies_serialize_flat() {
         let r = Reply::Scripts { scripts: vec![ScriptRef { id: "a".into(), title: "T".into(), words: 3 }] };
         assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"scripts":[{"id":"a","title":"T","words":3}]}"#);
-        let r = Reply::Script(ScriptText { id: "a".into(), title: "T".into(), body: "b".into() });
-        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"id":"a","title":"T","body":"b"}"#);
+        let r = Reply::Script(ScriptText {
+            id: "a".into(),
+            title: "T".into(),
+            body: "b".into(),
+            rich: None,
+            spoken: vec![],
+        });
+        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"id":"a","title":"T","body":"b","rich":null,"spoken":[]}"#);
     }
 
     #[test]

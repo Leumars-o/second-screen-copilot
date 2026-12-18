@@ -353,6 +353,8 @@ async fn overlay_action(app: AppHandle, window: tauri::Window, action: overlay::
                 id: s.summary.id.to_string(),
                 title: s.summary.title,
                 body: s.body,
+                rich: s.rich,
+                spoken: s.spoken,
             })))
         }
         A::Prompter { on } => {
@@ -585,6 +587,7 @@ struct ScriptView {
     source_name: Option<String>,
     words: usize,
     updated_at: u64,
+    styled: bool,
 }
 
 fn script_view(s: ssc_memory::scripts::ScriptSummary) -> ScriptView {
@@ -595,6 +598,7 @@ fn script_view(s: ssc_memory::scripts::ScriptSummary) -> ScriptView {
         source_name: s.source_name,
         words: s.words,
         updated_at: s.updated_at,
+        styled: s.styled,
     }
 }
 
@@ -603,6 +607,8 @@ struct ScriptFull {
     #[serde(flatten)]
     view: ScriptView,
     body: String,
+    rich: Option<ssc_memory::rich::RichDoc>,
+    spoken: Vec<u16>,
 }
 
 #[tauri::command]
@@ -613,7 +619,7 @@ async fn list_scripts(st: State<'_, AppState>) -> Res<Vec<ScriptView>> {
 #[tauri::command]
 async fn get_script(st: State<'_, AppState>, id: String) -> Res<ScriptFull> {
     let s = memory(&st).await?.script(parse_id(&id)?).map_err(err)?.ok_or("script not found")?;
-    Ok(ScriptFull { view: script_view(s.summary), body: s.body })
+    Ok(ScriptFull { view: script_view(s.summary), body: s.body, rich: s.rich, spoken: s.spoken })
 }
 
 #[tauri::command]
@@ -688,6 +694,12 @@ async fn import_script_media(app: AppHandle) -> Res<Option<ScriptView>> {
 #[tauri::command]
 async fn update_script(st: State<'_, AppState>, id: String, title: String, body: String) -> Res<ScriptView> {
     Ok(script_view(memory(&st).await?.update_script(parse_id(&id)?, &title, &body).map_err(err)?.summary))
+}
+
+/// CR-29: which styles of a styled script are read aloud.
+#[tauri::command]
+async fn set_script_spoken(st: State<'_, AppState>, id: String, styles: Vec<u16>) -> Res<()> {
+    memory(&st).await?.set_script_spoken(parse_id(&id)?, &styles).map(|_| ()).map_err(err)
 }
 
 #[tauri::command]
@@ -1058,6 +1070,7 @@ pub fn run() {
             import_script_media,
             update_script,
             delete_script,
+            set_script_spoken,
             prompter_open
         ])
         .setup(move |app| {

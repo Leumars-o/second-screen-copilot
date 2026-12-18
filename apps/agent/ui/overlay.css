@@ -113,6 +113,10 @@ body.collapsed #bar { border-bottom: none; }
 #pr-scroll::-webkit-scrollbar { display: none; }
 #pr-text { position: relative; padding: 0 16px 0 22px; font-size: var(--pfs, 28px); line-height: 1.4; font-weight: 500; }
 #pr-text p { margin: 0 0 .8em; white-space: pre-wrap; }
+/* CR-29 styled scripts: spacing comes from the document; text not read aloud is dimmed. */
+#pr-text p.rich { margin-bottom: 0; }
+#pr-text .quiet { opacity: .6; }
+#pr-text .quiet.tinted { opacity: .85; } /* the colour already sets it apart */
 #pr-marker { position: absolute; left: 0; right: 0; height: 0; border-top: 1px solid #3b82f640; pointer-events: none; }
 #pr-marker::before { content: ""; position: absolute; left: 4px; top: -6px; border: 6px solid transparent; border-left: 9px solid var(--accent); }
 #pr-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px; color: var(--muted); font-size: 12px; line-height: 1.6; }

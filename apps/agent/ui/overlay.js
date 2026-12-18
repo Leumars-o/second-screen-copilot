@@ -572,15 +572,52 @@ async function loadScript(/** @type {string} */ id) {
   scriptId = s.id;
   localStorage.setItem("pr.script", s.id);
   words = s.body.split(/\s+/).filter(Boolean).length || 1;
-  const paras = s.body.split(/\n\s*\n/).map((/** @type {string} */ t) => t.trim()).filter(Boolean);
-  prText.replaceChildren(...paras.map((/** @type {string} */ t) => {
-    const p = el("p", "", t);
+  const paras = s.rich
+    ? richBlocks(s.rich, new Set(s.spoken))
+    : s.body.split(/\n\s*\n/).map((/** @type {string} */ t) => t.trim()).filter(Boolean).map((/** @type {string} */ t) => el("p", "", t));
+  for (const p of paras) {
     p.onclick = () => prScroll.scrollTo({ top: Math.min(maxScroll(), p.offsetTop - Math.round(prScroll.clientHeight * MARK)), behavior: "smooth" });
-    return p;
-  }));
+  }
+  prText.replaceChildren(...paras);
   prompterNote("");
   layout();
   prScroll.scrollTop = pos = store.get(`pos.${s.id}`, 0) * maxScroll();
+}
+
+const HEX = /^#[0-9a-f]{6}$/i;
+const clamp = (/** @type {unknown} */ v, /** @type {number} */ lo, /** @type {number} */ hi, /** @type {number} */ d) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d;
+};
+
+/**
+ * CR-29: a styled script (the document's weights, slants, colours, sizes, spacing and indents).
+ * Values are set one style property at a time from validated numbers and #rrggbb colours; text
+ * goes in through textContent. Styles not read aloud are dimmed.
+ */
+function richBlocks(/** @type {any} */ rich, /** @type {Set<number>} */ spoken) {
+  const styles = Array.isArray(rich.styles) ? rich.styles : [];
+  return (Array.isArray(rich.blocks) ? rich.blocks : []).map((/** @type {any} */ b) => {
+    const p = el("p", "rich");
+    // Prompter text is far bigger than print: spacing and indents are scaled down to match.
+    p.style.marginTop = `${clamp(b.gap, 0, 3, 0) * 0.5}em`;
+    p.style.marginLeft = `${Math.min(3, clamp(b.indent, 0, 12, 0) * 0.5)}em`;
+    for (const r of Array.isArray(b.runs) ? b.runs : []) {
+      const st = styles[r.s];
+      if (!st) continue;
+      const tinted = typeof st.shown === "string" && HEX.test(st.shown);
+      const span = el("span", spoken.has(r.s) ? "" : tinted ? "quiet tinted" : "quiet", String(r.t ?? ""));
+      if (st.bold) span.style.fontWeight = "700";
+      if (st.italic) span.style.fontStyle = "italic";
+      if (st.mono) span.style.fontFamily = "ui-monospace, Menlo, monospace";
+      if (tinted) span.style.color = st.shown;
+      // Headings stay bigger, but within reason at prompter size.
+      const rel = Math.round(clamp(st.rel, 0.85, 1.35, 1) * 100) / 100;
+      if (rel !== 1) span.style.fontSize = `${rel}em`;
+      p.append(span);
+    }
+    return p;
+  });
 }
 
 /** The prompter view opened: refresh the library (scripts change in Settings). */

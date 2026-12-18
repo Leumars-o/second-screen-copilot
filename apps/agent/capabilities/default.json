@@ -39,6 +39,7 @@
     "allow-import-script-media",
     "allow-update-script",
     "allow-delete-script",
+    "allow-set-script-spoken",
     "allow-prompter-open"
   ]
 }
