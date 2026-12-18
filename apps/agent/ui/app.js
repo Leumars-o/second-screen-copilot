@@ -44,8 +44,16 @@ function getField(/** @type {HTMLFormElement} */ f, /** @type {string} */ name) 
   return el.type === "checkbox" ? el.checked : el.value;
 }
 
+/** Was the agent running at the last state poll? Data sections load when it comes up. */
+let wasRunning = false;
+
 async function refreshState() {
   state = await invoke("get_state");
+  // The page can load before the agent is up (slow start, a Keychain prompt, a restart after
+  // saving settings). Profiles, instructions and About me need it running, so load them the
+  // moment it is; otherwise they stay empty until the window is reopened.
+  if (state.running && !wasRunning) loadData().catch(showError);
+  wasRunning = state.running;
   const st = $("#status");
   st.textContent = !state.running ? "not running" : state.capturing ? "capturing" : `ready · ${state.config.mode}`;
   st.className = "pill" + (state.capturing ? " on" : "");
@@ -345,6 +353,11 @@ async function refreshAll() {
   renderDisplay();
   renderKeys();
   await renderChecklist();
+  await loadData();
+}
+
+/** Sections read from the agent's memory; each is a no-op while the agent isn't running. */
+async function loadData() {
   await renderProfiles();
   await renderInstructions(true);
   await renderAbout();
