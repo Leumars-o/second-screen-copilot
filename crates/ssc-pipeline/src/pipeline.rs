@@ -885,11 +885,16 @@ async fn transcript_loop(
     trig: mpsc::Sender<TriggerInput>,
     cancel: CancellationToken,
 ) {
+    // CR-27: the mic's copies of the call audio (speakers, no headphones) go nowhere.
+    let mut echo = crate::echo::EchoGuard::default();
     loop {
         let seg = tokio::select! {
             _ = cancel.cancelled() => break,
             s = rx.recv() => match s { Some(s) => s, None => break },
         };
+        if !echo.keep(&seg) {
+            continue;
+        }
         let (sid, engine) = {
             let live = inner.live.lock().unwrap();
             (live.session_id, live.engine.clone())

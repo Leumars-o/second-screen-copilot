@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- CR-26 overlay. aria-hidden: kept out of the accessibility tree (the panel is too). -->
+<!-- CR-26/27 overlay. aria-hidden: kept out of the accessibility tree (the panel is too). -->
 <html lang="en" aria-hidden="true">
 <head>
   <meta charset="utf-8">
@@ -8,9 +8,69 @@
   <script type="module" src="overlay.js"></script>
 </head>
 <body role="presentation">
-  <div id="bar" data-tauri-drag-region>⌥ held: drag to move · scroll for earlier answers</div>
-  <div id="empty" class="pill">Copilot overlay · answers appear here</div>
-  <div id="cards"></div>
-  <div id="notice" hidden></div>
+  <div id="panel">
+    <div id="bar" data-tauri-drag-region>
+      <span class="grip" data-tauri-drag-region>⠿</span>
+      <span id="dot" class="dot" data-tauri-drag-region></span>
+      <span id="status" data-tauri-drag-region>starting…</span>
+      <select id="profile" title="Profile for the next capture"></select>
+      <button id="collapse" class="icon" title="Collapse">–</button>
+      <button id="hide" class="icon" title="Hide (⌥⇧O shows it again)">×</button>
+    </div>
+    <div id="notice" hidden><span id="notice-text"></span><button id="notice-x" class="icon" title="Dismiss">×</button></div>
+    <div id="body">
+      <nav id="rail">
+        <button id="listen" class="item"><span class="g">●</span><span class="l">Listen</span></button>
+        <button id="answer" class="item" title="Answer the last thing said"><span class="g">⚡</span><span class="l">Answer</span></button>
+        <button id="screen" class="item" title="Answer from the screen"><span class="g">▣</span><span class="l">Screen</span></button>
+        <span class="sep"></span>
+        <button class="item tab" data-view="answers"><span class="g">☰</span><span class="l">Answers</span></button>
+        <button class="item tab" data-view="transcript" title="What was said"><span class="g">≋</span><span class="l">Transcript</span></button>
+        <button class="item tab" data-view="stack" title="Screen stack"><span class="g">❏</span><span class="l">Stack</span><b id="stack-n" class="badge" hidden></b></button>
+        <button class="item tab" data-view="notes" title="Standing instructions"><span class="g">✎</span><span class="l">Notes</span><b id="notes-n" class="badge" hidden></b></button>
+        <span class="grow"></span>
+        <button class="item tab" data-view="display" title="Size and opacity"><span class="g">◐</span><span class="l">Display</span></button>
+      </nav>
+      <main id="main">
+        <div id="heard" hidden title="Open the full transcript"></div>
+        <section id="answers" class="view">
+          <div id="empty">Ask below, press <b>Answer</b>, or read the <b>Screen</b>.<br>Answers appear here.</div>
+        </section>
+        <section id="transcript" class="view" hidden>
+          <div class="viewbar"><b>Transcript</b><span class="grow"></span><span class="hint" id="tx-hint"></span></div>
+          <div id="tx-items"></div>
+        </section>
+        <section id="stack" class="view" hidden>
+          <div class="viewbar"><b>Screen stack</b><span class="grow"></span><button id="stack-add" class="btn">+ Add screen</button><button id="stack-clear" class="btn">Clear</button></div>
+          <div id="stack-items"></div>
+          <div class="hint">Optional: type a question below, then Send.</div>
+          <button id="stack-send" class="btn primary">Send stack</button>
+        </section>
+        <section id="notes" class="view" hidden>
+          <div class="viewbar"><b>Instructions</b><span class="grow"></span><button id="notes-screen" class="btn" title="Save the focused window as an instruction">+ Save screen</button></div>
+          <div id="notes-items"></div>
+          <div class="hint">Write or edit instructions in Settings or on the phone.</div>
+        </section>
+        <section id="display" class="view" hidden>
+          <div class="viewbar"><b>Display</b></div>
+          <div class="field"><span>Size</span><span class="seg"><button class="size" data-size="s">S</button><button class="size" data-size="m">M</button><button class="size" data-size="l">L</button><button class="size" data-size="xl">XL</button></span></div>
+          <div class="field"><span>Opacity</span><input id="opacity" type="range" min="0.2" max="1" step="0.05"></div>
+          <div class="field"><span>Show my lines (You) in the transcript</span><input id="show-mine" type="checkbox"></div>
+          <div class="hint">⌥⇧O hides and restores the overlay from anywhere.</div>
+          <div class="hint">Where answers go (phone, here, or both) is in Settings → Display.</div>
+        </section>
+        <div id="chips">
+          <button class="chip" data-ask="What should I say next?">What should I say?</button>
+          <button class="chip" data-ask="Give me two good follow-up questions to ask.">Follow-up questions</button>
+          <button class="chip" data-ask="Fact-check what was just said.">Fact-check</button>
+          <button class="chip" data-ask="Recap the conversation so far in a few bullets.">Recap</button>
+        </div>
+        <form id="ask">
+          <input id="ask-text" autocomplete="off" spellcheck="false" placeholder="Ask or follow up…">
+          <button id="ask-send" class="send" type="submit" title="Send (Enter). Esc gives focus back.">↑</button>
+        </form>
+      </main>
+    </div>
+  </div>
 </body>
 </html>

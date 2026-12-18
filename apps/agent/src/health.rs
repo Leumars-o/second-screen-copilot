@@ -14,6 +14,8 @@ pub struct Inputs {
     pub mode: Mode,
     /// (id, status) from the first-run checklist: "screen", "accessibility", "microphone".
     pub permissions: Vec<(&'static str, Status)>,
+    /// CR-27: the mic is transcribed during capture.
+    pub listen_mic: bool,
     pub groq_key: bool,
     pub gemini_key: bool,
     pub lan: LanTlsStatus,
@@ -38,7 +40,12 @@ fn ago(now: u64, t: u64) -> String {
 pub fn build(i: &Inputs) -> AgentStatus {
     let mut checks = vec![check("agent", "Agent", CheckState::Ok, "running")];
     checks.push(if i.pipeline.capturing {
-        check("capture", "Capture", CheckState::Ok, "listening (mic + call audio)")
+        check(
+            "capture",
+            "Capture",
+            CheckState::Ok,
+            if i.listen_mic { "listening (call audio + mic)" } else { "listening (call audio)" },
+        )
     } else {
         check("capture", "Capture", CheckState::Off, "stopped; ⌘⇧Space to start (screen hotkey works anyway)")
     });
@@ -51,7 +58,11 @@ pub fn build(i: &Inputs) -> AgentStatus {
     };
     checks.push(permission("screen", "Screen Recording", "screen answers and call audio", CheckState::Error));
     checks.push(permission("accessibility", "Accessibility", "reading window text", CheckState::Warn));
-    checks.push(permission("microphone", "Microphone", "transcribing you", CheckState::Warn));
+    checks.push(if i.listen_mic {
+        permission("microphone", "Microphone", "transcribing you", CheckState::Warn)
+    } else {
+        check("microphone", "Microphone", CheckState::Off, "not used: Listen hears the call audio only")
+    });
 
     checks.push(match (i.mode, i.groq_key, i.gemini_key) {
         (Mode::Local, _, _) => check("models", "Answer models", CheckState::Ok, "local-only (no cloud keys used)"),
@@ -114,6 +125,7 @@ pub fn provider(cfg: Config, secrets: Arc<dyn SecretStore>, lan: LanStatusFn) ->
         let key = |k: SecretKey| secrets.get(&k).ok().flatten().is_some_and(|s| !s.is_empty());
         build(&Inputs {
             mode: cfg.mode,
+            listen_mic: cfg.listen_mic,
             permissions: permissions::checklist().into_iter().map(|c| (c.id, c.status)).collect(),
             groq_key: key(SecretKey::Groq),
             gemini_key: key(SecretKey::Gemini),
@@ -133,6 +145,7 @@ mod tests {
     fn inputs() -> Inputs {
         Inputs {
             mode: Mode::Cloud,
+            listen_mic: true,
             permissions: vec![
                 ("screen", Status::Granted),
                 ("accessibility", Status::Granted),
@@ -188,6 +201,19 @@ mod tests {
         assert_eq!(st("screen"), CheckState::Error);
         assert_eq!(st("microphone"), CheckState::Warn);
         assert_eq!(s.health, Health::Error);
+    }
+
+    #[test]
+    fn mic_off_is_not_a_problem() {
+        let mut i = inputs();
+        i.listen_mic = false;
+        i.permissions = vec![("screen", Status::Granted), ("microphone", Status::Missing)];
+        i.pipeline.capturing = true;
+        let s = build(&i);
+        let c = |id: &str| s.checks.iter().find(|c| c.id == id).unwrap().clone();
+        assert_eq!(c("microphone").state, CheckState::Off);
+        assert_eq!(c("capture").detail, "listening (call audio)");
+        assert_ne!(s.health, Health::Error);
     }
 
     #[test]

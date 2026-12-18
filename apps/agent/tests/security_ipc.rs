@@ -43,6 +43,11 @@ const COMMANDS: &[&str] = &[
     // `toggle_overlay` takes nothing. Both return only a bool or nothing. No secrets, no paths.
     "set_overlay",
     "toggle_overlay",
+    // CR-27 (reviewed): the overlay page's only command. A tagged action enum (unknown kinds
+    // rejected); phone commands pass `overlay::allowed` (no deletes or edits) and the same
+    // handler as the phone's. Returns controls state: profile ids/names, flags, numbers. Refuses
+    // any window but the overlay.
+    "overlay_action",
 ];
 
 fn handler_list(app: &str) -> Vec<String> {
@@ -131,8 +136,14 @@ fn page_can_write_only_api_keys() {
 #[test]
 fn webview_permissions_and_csp_are_minimal() {
     let caps: serde_json::Value = serde_json::from_str(&read("capabilities/default.json")).unwrap();
-    assert_eq!(caps["permissions"], serde_json::json!(["core:default"]), "no fs/shell/http/opener plugin access");
     assert_eq!(caps["windows"], serde_json::json!(["main"]));
+    // core:default plus one allow-<command> per settings command; no fs/shell/http/opener plugin
+    // access, and not the overlay's command.
+    let mut want = vec!["core:default".to_string()];
+    want.extend(COMMANDS.iter().filter(|c| **c != "overlay_action").map(|c| format!("allow-{}", c.replace('_', "-"))));
+    let got: Vec<String> =
+        caps["permissions"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(got, want, "settings window permissions");
 
     let conf: serde_json::Value = serde_json::from_str(&read("tauri.conf.json")).unwrap();
     let csp = conf["app"]["security"]["csp"].as_str().expect("a CSP is set");
@@ -148,21 +159,49 @@ fn webview_permissions_and_csp_are_minimal() {
     assert!(conf["plugins"].is_null() || conf["plugins"].as_object().is_some_and(|p| p.is_empty()));
 }
 
-/// CR-26: the overlay window only listens to events and can be dragged. Nothing else.
+/// Without an app command manifest Tauri lets every window call every command, so build.rs must
+/// list exactly the registered commands: then each window gets only what its capability grants.
+#[test]
+fn every_command_is_in_the_manifest() {
+    let build = read("build.rs");
+    let start = build.find(".commands(&[").expect("app manifest in build.rs") + ".commands(&[".len();
+    let listed: Vec<String> = build[start..start + build[start..].find(']').unwrap()]
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(listed, handler_list(&read("src/app.rs")));
+}
+
+/// CR-26/27: the overlay window listens to events, can be dragged, and calls overlay_action.
 #[test]
 fn overlay_window_permissions_are_minimal() {
     let caps: serde_json::Value = serde_json::from_str(&read("capabilities/overlay.json")).unwrap();
     assert_eq!(caps["windows"], serde_json::json!(["overlay"]));
     assert_eq!(
         caps["permissions"],
-        serde_json::json!(["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-start-dragging"])
+        serde_json::json!([
+            "core:event:allow-listen",
+            "core:event:allow-unlisten",
+            "core:window:allow-start-dragging",
+            "allow-overlay-action"
+        ])
     );
-    // Answer text is model output: the overlay renders it as text, never as HTML, and the page
-    // calls no commands.
+    // Answer text is model output: the overlay renders it as text, never as HTML, and invokes
+    // only overlay_action.
     let js = read("ui/overlay.js");
-    for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "new Function", "document.write", "invoke("] {
+    for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "new Function", "document.write"] {
         assert!(!js.contains(bad), "ui/overlay.js uses {bad}");
     }
+    let calls: Vec<&str> = js.match_indices("invoke(").map(|(i, _)| &js[i..]).collect();
+    assert!(
+        !calls.is_empty() && calls.iter().all(|c| c.starts_with("invoke(\"overlay_action\"")),
+        "overlay invokes only overlay_action"
+    );
+    let app = read("src/app.rs");
+    let action = &app[app.find("async fn overlay_action").unwrap()..];
+    assert!(action.contains("window.label() != overlay::LABEL"), "overlay_action must refuse other windows");
+    assert!(action.contains("overlay::allowed(&command)"), "phone commands from the overlay go through the allowlist");
     let html = read("ui/overlay.html");
     assert!(!html.contains("<script>"), "inline script in overlay.html");
     assert!(html.contains(r#"aria-hidden="true""#), "overlay must stay out of the accessibility tree");

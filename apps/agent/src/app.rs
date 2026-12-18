@@ -74,6 +74,8 @@ impl AppState {
                 let s = Arc::new(s);
                 if let Some(app) = self.handle.get() {
                     overlay::spawn_forwarder(app, s.display.subscribe());
+                    // A new system (start or restart): the overlay re-reads its controls state.
+                    let _ = tauri::Emitter::emit_to(app, overlay::LABEL, "overlay:sync", ());
                 }
                 // CR-23: agent.status for the phone. Weak: the pipeline lives inside the system.
                 let weak = Arc::downgrade(&s);
@@ -271,7 +273,115 @@ async fn toggle_overlay(app: AppHandle) -> Res<bool> {
     Ok(overlay::toggle(&app))
 }
 
-/// The user dragged the overlay (only possible while ⌥ is held): keep the spot, debounced.
+/// CR-27: the overlay page's only command. Callable from the overlay window only (its
+/// capability grants nothing else, and the label is checked here too). Phone commands go through
+/// the allowlist in [`overlay::allowed`] and then the same handler as the phone's.
+#[tauri::command]
+async fn overlay_action(
+    app: AppHandle,
+    window: tauri::Window,
+    action: overlay::Action,
+) -> Res<Option<overlay::Snapshot>> {
+    use overlay::Action as A;
+    if window.label() != overlay::LABEL {
+        return Err("overlay window only".into());
+    }
+    let st = app.state::<AppState>();
+    match action {
+        A::Command { command } => {
+            if !overlay::allowed(&command) {
+                return Err("not available from the overlay".into());
+            }
+            let s = st.system.get().ok_or("agent not running")?;
+            s.display.inject(command).map_err(err)?;
+            Ok(None)
+        }
+        A::Listen { profile } => {
+            // Starts capture (with the profile, if one is picked) or stops it.
+            toggle_capture_inner(&app, profile.filter(|p| !p.is_empty())).await?;
+            Ok(Some(overlay_snapshot(&app).await))
+        }
+        A::AnswerNow => {
+            st.system.get().and_then(|s| s.pipeline.answer_now());
+            Ok(None)
+        }
+        A::Keyboard { on } => {
+            overlay::set_keyboard(&app, on);
+            Ok(None)
+        }
+        A::Size { size } => {
+            let (w, h) = overlay::preset(size);
+            update_overlay_style(&app, |o| {
+                o.width = w;
+                o.height = h;
+            })?;
+            Ok(Some(overlay_snapshot(&app).await))
+        }
+        A::Opacity { opacity } => {
+            update_overlay_style(&app, |o| o.opacity = opacity)?;
+            Ok(None)
+        }
+        A::ShowMine { on } => {
+            update_overlay_style(&app, |o| o.show_my_transcript = on)?;
+            Ok(Some(overlay_snapshot(&app).await))
+        }
+        A::Collapse { on } => {
+            let ctl = app.state::<overlay::OverlayCtl>();
+            ctl.set_collapsed(on);
+            overlay::apply_style(&app, &ctl.style());
+            Ok(Some(overlay_snapshot(&app).await))
+        }
+        A::Hide => {
+            overlay::set_visible(&app, false);
+            Ok(None)
+        }
+        A::Sync => Ok(Some(overlay_snapshot(&app).await)),
+    }
+}
+
+/// Change the overlay's look from the overlay itself: clamped, saved, applied live.
+fn update_overlay_style(app: &AppHandle, f: impl FnOnce(&mut Overlay)) -> Res<()> {
+    let st = app.state::<AppState>();
+    let (c, o) = {
+        let mut cfg = st.cfg.lock().unwrap();
+        f(&mut cfg.overlay);
+        cfg.overlay = cfg.overlay.clone().clamped();
+        (cfg.clone(), cfg.overlay.clone())
+    };
+    c.save(&Config::default_path()).map_err(err)?;
+    overlay::apply_style(app, &o);
+    Ok(())
+}
+
+async fn overlay_snapshot(app: &AppHandle) -> overlay::Snapshot {
+    let st = app.state::<AppState>();
+    let ctl = app.state::<overlay::OverlayCtl>();
+    let style = ctl.style();
+    let system = st.system.get();
+    let profiles = match &system {
+        Some(s) => s.memory.profiles().unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let size = [overlay::SizePreset::S, overlay::SizePreset::M, overlay::SizePreset::L, overlay::SizePreset::Xl]
+        .into_iter()
+        .find(|p| overlay::preset(*p) == (style.width, style.height));
+    overlay::Snapshot {
+        running: system.is_some(),
+        capturing: system.as_ref().is_some_and(|s| s.pipeline.is_capturing()),
+        profiles: profiles.into_iter().map(|p| overlay::ProfileRef { id: p.id, name: p.name }).collect(),
+        answers_to: style.answers_to,
+        live: st.display.overlay_live(),
+        opacity: style.opacity,
+        font_size: style.font_size,
+        size,
+        collapsed: ctl.is_collapsed(),
+        show_my_transcript: style.show_my_transcript,
+        notice: ctl.notice(),
+    }
+}
+
+/// The overlay moved (dragged by its top bar, or placed by a style change): keep the spot,
+/// debounced.
 fn remember_overlay_position(app: &AppHandle, seq: &Arc<AtomicU64>) {
     let mine = seq.fetch_add(1, Ordering::SeqCst) + 1;
     let (app, seq) = (app.clone(), seq.clone());
@@ -681,7 +791,8 @@ pub fn run() {
             permission_checklist,
             request_permission,
             set_overlay,
-            toggle_overlay
+            toggle_overlay,
+            overlay_action
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -730,13 +841,10 @@ pub fn run() {
             // CR-26: the overlay panel exists from launch (hidden), so showing it is instant.
             match overlay::create(app.handle(), &cfg.overlay) {
                 Ok(()) => {
-                    overlay::install_option_monitor(app.handle());
                     if let Some(w) = app.get_webview_window(overlay::LABEL) {
                         let (app2, seq) = (app.handle().clone(), Arc::new(AtomicU64::new(0)));
                         w.on_window_event(move |e| {
-                            if matches!(e, tauri::WindowEvent::Moved(_))
-                                && app2.state::<overlay::OverlayCtl>().is_interactive()
-                            {
+                            if matches!(e, tauri::WindowEvent::Moved(_)) {
                                 remember_overlay_position(&app2, &seq);
                             }
                         });

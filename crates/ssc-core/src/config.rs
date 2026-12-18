@@ -44,6 +44,11 @@ pub struct Config {
     pub pwa_url: Option<String>,
     /// CR-26: where answers are shown (phone, on-screen overlay, or both) and how the overlay looks.
     pub overlay: Overlay,
+    /// CR-27: also transcribe the microphone while capturing (default on). Answers trigger on the
+    /// call audio only; the mic adds the user's replies as "me:" context for follow-ups and the
+    /// user's side of the summary. Its copies of the call audio are dropped (`echo`). Off saves a
+    /// second STT stream.
+    pub listen_mic: bool,
 }
 
 /// CR-26: where answer cards appear.
@@ -84,6 +89,9 @@ pub struct Overlay {
     /// Top-left corner in points (global screen coordinates) after the user moved it.
     /// None = top centre of the main display, under the camera.
     pub position: Option<(i32, i32)>,
+    /// CR-27: show the user's own (mic) lines in the overlay transcript, labelled "You", besides
+    /// the other side's. Display only: the mic is still transcribed for context when this is off.
+    pub show_my_transcript: bool,
 }
 
 impl Overlay {
@@ -99,7 +107,15 @@ impl Overlay {
 
 impl Default for Overlay {
     fn default() -> Self {
-        Self { answers_to: DisplayTarget::Phone, opacity: 0.85, width: 440, height: 320, font_size: 15, position: None }
+        Self {
+            answers_to: DisplayTarget::Phone,
+            opacity: 0.85,
+            width: 440,
+            height: 320,
+            font_size: 15,
+            position: None,
+            show_my_transcript: true,
+        }
     }
 }
 
@@ -191,6 +207,7 @@ impl Default for Config {
             screen_watch: false,
             pwa_url: None,
             overlay: Overlay::default(),
+            listen_mic: true,
         }
     }
 }
@@ -307,6 +324,8 @@ mod tests {
         assert_eq!(c.overlay, Overlay::default());
         assert_eq!(c.overlay.answers_to, DisplayTarget::Phone);
         assert_eq!(c.hotkeys.overlay_toggle, "Alt+Shift+O");
+        // CR-27: the mic is transcribed (for context) unless turned off.
+        assert!(c.listen_mic);
 
         let c: Config =
             toml::from_str("[overlay]\nanswers_to = \"both\"\nopacity = 3.0\nwidth = 10\nposition = [40, 60]\n")

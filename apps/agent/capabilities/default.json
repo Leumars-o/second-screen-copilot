@@ -1,7 +1,36 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Settings window: core APIs only. Hotkeys are registered from Rust, not from the page.",
-  "windows": ["main"],
-  "permissions": ["core:default"]
+  "description": "Settings window: core APIs and the settings commands. Hotkeys are registered from Rust, not from the page. Not overlay_action.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "allow-get-state",
+    "allow-save-config",
+    "allow-set-secret",
+    "allow-get-about-me",
+    "allow-set-about-me",
+    "allow-list-profiles",
+    "allow-put-profile",
+    "allow-list-docs",
+    "allow-upload-doc",
+    "allow-delete-doc",
+    "allow-list-instructions",
+    "allow-add-instruction-text",
+    "allow-add-instruction-file",
+    "allow-set-instruction-active",
+    "allow-update-instruction",
+    "allow-delete-instruction",
+    "allow-toggle-capture",
+    "allow-answer-now",
+    "allow-begin-pairing",
+    "allow-unpair",
+    "allow-debug-stats",
+    "allow-permission-checklist",
+    "allow-request-permission",
+    "allow-set-overlay",
+    "allow-toggle-overlay"
+  ]
 }

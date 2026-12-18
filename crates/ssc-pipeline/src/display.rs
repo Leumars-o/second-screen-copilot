@@ -3,7 +3,12 @@
 //! [`DisplayTee`] sits between the pipeline and the phone transport. Answer frames
 //! (`answer.start` / `answer.delta` / `answer.end`) go to the overlay and/or the phone per
 //! [`DisplayState`]. Every other message (status, logs, lists, summaries) goes to the phone
-//! only. The overlay is a local broadcast the agent forwards into its overlay window.
+//! only, and while the overlay is live the state it shows (status, session, transcript,
+//! instruction list, screen stack) is mirrored to it. The overlay is a local broadcast the agent
+//! forwards into its overlay window.
+//!
+//! The overlay also sends commands: [`DisplayTee::inject`] feeds a [`Command`] into the same
+//! stream the phone's commands arrive on, so every action runs through the one command handler.
 //!
 //! Safety rule: the phone also gets answers whenever the overlay can't show them, i.e. it is
 //! hidden, or its capture self-test found it visible to screen capture. An answer is never
@@ -11,11 +16,11 @@
 
 use async_trait::async_trait;
 use ssc_core::config::DisplayTarget;
-use ssc_core::protocol::{Envelope, Message};
+use ssc_core::protocol::{Command, Envelope, Message};
 use ssc_core::traits::Transport;
 use ssc_core::{Result, SscError};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
@@ -66,11 +71,24 @@ fn decode(v: u8) -> DisplayTarget {
     }
 }
 
+/// Commands the overlay queues before the pipeline reads them.
+const INJECT_QUEUE: usize = 64;
+
 /// Where one message goes: `(phone, overlay)`. Pure; the whole routing policy is here.
 pub fn route(msg: &Message, target: DisplayTarget, overlay_live: bool) -> (bool, bool) {
     let is_answer = matches!(msg, Message::AnswerStart(_) | Message::AnswerDelta(_) | Message::AnswerEnd(_));
     if !is_answer {
-        return (true, false);
+        // The overlay's controls need the agent's state; only while it is proven hidden.
+        let state = matches!(
+            msg,
+            Message::AgentStatus(_)
+                | Message::SessionStart(_)
+                | Message::SessionEnd(_)
+                | Message::TranscriptPartial(_)
+                | Message::InstructionList(_)
+                | Message::ScreenStack(_)
+        );
+        return (true, state && overlay_live);
     }
     let overlay = target.includes_overlay() && overlay_live;
     let phone = target.includes_phone() || !overlay;
@@ -81,11 +99,21 @@ pub struct DisplayTee {
     phone: Arc<dyn Transport>,
     state: Arc<DisplayState>,
     overlay: broadcast::Sender<Message>,
+    /// Set once the pipeline takes the incoming stream.
+    injector: Mutex<Option<mpsc::Sender<Envelope>>>,
 }
 
 impl DisplayTee {
     pub fn new(phone: Arc<dyn Transport>, state: Arc<DisplayState>) -> Self {
-        Self { phone, state, overlay: broadcast::channel(OVERLAY_QUEUE).0 }
+        Self { phone, state, overlay: broadcast::channel(OVERLAY_QUEUE).0, injector: Mutex::new(None) }
+    }
+
+    /// Run a command from the overlay exactly as if the phone had sent it.
+    pub fn inject(&self, command: Command) -> Result<()> {
+        let tx = self.injector.lock().unwrap().clone();
+        let tx = tx.ok_or_else(|| SscError::Unavailable("the agent isn't taking commands yet".into()))?;
+        let env = Envelope { seq: 0, ts: 0, session_id: None, message: Message::Command(command) };
+        tx.try_send(env).map_err(|e| SscError::Unavailable(format!("command not queued: {e}")))
     }
 
     /// Answer frames routed to the overlay, in order.
@@ -114,8 +142,25 @@ impl Transport for DisplayTee {
         }
     }
 
+    /// The phone's commands and the overlay's, merged. Taken once, like any transport's.
     fn take_incoming(&self) -> Option<mpsc::Receiver<Envelope>> {
-        self.phone.take_incoming()
+        let mut slot = self.injector.lock().unwrap();
+        if slot.is_some() {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel(INJECT_QUEUE);
+        if let Some(mut phone) = self.phone.take_incoming() {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                while let Some(env) = phone.recv().await {
+                    if tx.send(env).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        *slot = Some(tx);
+        Some(rx)
     }
 }
 
@@ -130,6 +175,10 @@ mod tests {
     }
     fn log() -> Message {
         Message::AgentLog(AgentLog { entries: vec![] })
+    }
+    fn stack() -> Message {
+        serde_json::from_value(serde_json::json!({"type": "screen.stack", "payload": {"rev": 1, "part": 0, "parts": 1, "items": [], "max": 6}}))
+            .expect("screen.stack fixture")
     }
 
     #[test]
@@ -147,8 +196,10 @@ mod tests {
         ];
         for (t, live, want) in cases {
             assert_eq!(route(&delta(), t, live), want, "{t:?} live={live}");
-            // Everything that isn't an answer stays on the phone only.
+            // Logs stay on the phone only.
             assert_eq!(route(&log(), t, live), (true, false), "{t:?} live={live}");
+            // The overlay's state is mirrored only while it's live, whatever the answer target.
+            assert_eq!(route(&stack(), t, live), (true, live), "{t:?} live={live}");
         }
     }
 
@@ -212,5 +263,37 @@ mod tests {
         // Overlay "live" but no window listening: the phone's error comes through.
         drop(_rx);
         assert!(tee.send(None, delta()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn overlay_commands_join_the_phone_stream() {
+        struct WithIncoming(Mutex<Option<mpsc::Receiver<Envelope>>>);
+        #[async_trait]
+        impl Transport for WithIncoming {
+            async fn send(&self, _: Option<Uuid>, _: Message) -> Result<()> {
+                Ok(())
+            }
+            fn take_incoming(&self) -> Option<mpsc::Receiver<Envelope>> {
+                self.0.lock().unwrap().take()
+            }
+        }
+        let (phone_tx, phone_rx) = mpsc::channel(4);
+        let tee = DisplayTee::new(
+            Arc::new(WithIncoming(Mutex::new(Some(phone_rx)))),
+            Arc::new(DisplayState::new(DisplayTarget::Phone)),
+        );
+        // Before the pipeline takes the stream there is nowhere to send.
+        assert!(tee.inject(Command::Screen).is_err());
+        let mut rx = tee.take_incoming().expect("stream");
+        assert!(tee.take_incoming().is_none(), "taken once");
+
+        tee.inject(Command::Screen).unwrap();
+        let env = rx.recv().await.unwrap();
+        assert!(matches!(env.message, Message::Command(Command::Screen)));
+
+        let phone_cmd = Envelope { seq: 7, ts: 1, session_id: None, message: Message::Command(Command::AgentSync) };
+        phone_tx.send(phone_cmd).await.unwrap();
+        let env = rx.recv().await.unwrap();
+        assert!(matches!(env.message, Message::Command(Command::AgentSync)));
     }
 }

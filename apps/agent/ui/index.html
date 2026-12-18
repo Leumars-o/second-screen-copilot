@@ -46,7 +46,7 @@
 
     <section>
       <h2>Display</h2>
-      <p class="muted">Where answer cards appear. The overlay floats over every app, never takes focus and lets clicks through. Hold ⌥ to drag it or scroll its earlier answers. It is hidden from screen sharing, and the agent checks this on this Mac the first time the overlay is shown. If the check fails, answers stay on the phone. <span id="overlay-hotkey"></span></p>
+      <p class="muted">Where answer cards appear. The overlay is a small control panel that floats over every app: click its buttons without taking focus from your meeting, drag it by its top bar. Typing in its box takes the keyboard until you press Enter or Esc (a page that watches for focus loss can notice that moment). It is hidden from screen sharing, and the agent checks this on this Mac the first time the overlay is shown. If the check fails, answers stay on the phone. <span id="overlay-hotkey"></span></p>
       <form id="display" class="grid">
         <label>Answers go to
           <select name="answers_to"><option value="phone">Phone</option><option value="overlay">Overlay on this screen</option><option value="both">Both</option></select>
@@ -125,6 +125,7 @@
         <label class="check"><input type="checkbox" name="redaction"> Redact card numbers, IDs and passwords before cloud calls</label>
         <label class="check"><input type="checkbox" name="redact_emails"> Also redact emails</label>
         <label class="check"><input type="checkbox" name="keep_transcripts"> Keep transcripts in session history</label>
+        <label class="check"><input type="checkbox" name="listen_mic"> Transcribe my microphone too, as context for follow-ups and the summary (answers trigger on what the other side says either way; your mic's copy of their voice from the speakers is dropped). Off: only the call audio is heard.</label>
         <label class="check"><input type="checkbox" name="screen_watch"> Watch the screen during capture (big screen changes trigger answers). Off: the screen is read only when you press the screen hotkey.</label>
         <label>Relay URL <input name="relay_url" placeholder="wss://relay.example.com"></label>
         <label>LAN domain <input name="lan_domain" placeholder="copilot.example.com"></label>

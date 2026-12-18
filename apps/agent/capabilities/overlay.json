@@ -1,7 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "overlay",
-  "description": "CR-26 overlay window: receive-only. It listens to events and can be dragged while ⌥ is held; its page calls no app commands.",
-  "windows": ["overlay"],
-  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-start-dragging"]
+  "description": "CR-26/27 overlay window: listens to events, drags by its top bar, and calls one app command, overlay_action (allowlisted in src/overlay.rs). No settings commands, no secrets.",
+  "windows": [
+    "overlay"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging",
+    "allow-overlay-action"
+  ]
 }

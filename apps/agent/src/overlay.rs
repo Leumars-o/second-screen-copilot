@@ -1,14 +1,16 @@
-//! CR-26: the on-screen overlay, a second place for answer cards besides the phone.
+//! CR-26/CR-27: the on-screen overlay, a compact control panel and answer view besides the phone.
 //!
 //! The window is an `NSPanel` (via `tauri-nspanel`) that:
-//! - never activates the app or takes key/main status (non-activating panel; it is shown with
-//!   `orderFrontRegardless`), so the app being used (Zoom, a browser) keeps keyboard focus and
-//!   its page never sees a blur;
+//! - never activates the app (non-activating panel, shown with `orderFrontRegardless`), so the
+//!   app being used (Zoom, a browser) stays frontmost;
+//! - takes the mouse while the pointer is over it (buttons, scrolling, dragging by its top bar)
+//!   without moving keyboard focus: it cannot become key, so the app underneath keeps focus and
+//!   its page sees no blur (measured: button clicks leave the other window key);
+//! - takes the keyboard only while its text box is in use ([`set_keyboard`]): clicking into the
+//!   box makes it key (that one is visible to the app below as a blur), and Enter, Esc or
+//!   leaving the box hands focus straight back (measured: the other window becomes key again);
 //! - floats at status-bar level on every Space, including over full-screen apps, and stays out
 //!   of ⌘Tab, ⌘\` and Mission Control;
-//! - is click-through: clicks, scrolls and the cursor shape all belong to the app underneath.
-//!   Holding ⌥ alone makes it interactive (drag to move, scroll its history); releasing ⌥ makes
-//!   it click-through again;
 //! - is excluded from screen capture (`sharingType = .none`) and from the accessibility tree.
 //!
 //! Exclusion from capture is not taken on trust: the first time the overlay is shown, it draws a
@@ -16,8 +18,9 @@
 //! when the marker is absent from the capture is the overlay "live" and gets answers
 //! ([`ssc_pipeline::display`]); otherwise answers stay on the phone and the overlay says why.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ssc_core::config::Overlay;
+use ssc_core::protocol::Command;
 use ssc_pipeline::display::DisplayState;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +31,127 @@ pub const LABEL: &str = "overlay";
 pub const PROBE_PT: i32 = 24;
 /// Default gap below the top of the main display (clears the menu bar and notch).
 const TOP_GAP_PT: f64 = 44.0;
+/// Height of the collapsed overlay: the top bar only.
+pub const BAR_PT: u32 = 40;
+
+/// May the panel become key (take the keyboard)? Only while its text box is in use. Read by
+/// AppKit on every `canBecomeKeyWindow`, so a WebView asking for key on an ordinary click is
+/// refused unless the user is typing.
+static KEYBOARD: AtomicBool = AtomicBool::new(false);
+
+pub fn keyboard_allowed() -> bool {
+    KEYBOARD.load(Ordering::SeqCst)
+}
+
+/// What the overlay page may ask for (`overlay_action`). Anything else is rejected at
+/// deserialisation.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    /// A phone command, run through the same handler (only those [`allowed`] lets through).
+    Command {
+        command: Command,
+    },
+    /// Start capture with a profile, or stop it.
+    Listen {
+        profile: Option<String>,
+    },
+    AnswerNow,
+    /// The text box got (`on`) or lost the user's typing.
+    Keyboard {
+        on: bool,
+    },
+    Size {
+        size: SizePreset,
+    },
+    Opacity {
+        opacity: f64,
+    },
+    /// Show the user's own lines in the transcript.
+    ShowMine {
+        on: bool,
+    },
+    Collapse {
+        on: bool,
+    },
+    Hide,
+    /// The overlay's controls state ([`Snapshot`]).
+    Sync,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SizePreset {
+    S,
+    M,
+    L,
+    Xl,
+}
+
+/// Width × height in points for a size preset.
+pub fn preset(size: SizePreset) -> (u32, u32) {
+    match size {
+        SizePreset::S => (360, 240),
+        SizePreset::M => (440, 340),
+        SizePreset::L => (560, 440),
+        SizePreset::Xl => (720, 560),
+    }
+}
+
+/// Phone commands the overlay may send. Reading, answering, the screen stack and switching
+/// instructions on or off; never deleting or editing memory, instructions or contacts (those
+/// stay on the phone and in settings, so a bug in the overlay page can't destroy anything).
+pub fn allowed(c: &Command) -> bool {
+    use Command::*;
+    match c {
+        Pin { .. }
+        | Regenerate { .. }
+        | Shorter { .. }
+        | Number { .. }
+        | ExpandAll { .. }
+        | Screen
+        | AgentSync
+        | Followup { .. }
+        | Feedback { .. }
+        | InstructionList
+        | InstructionScreen
+        | InstructionSetActive { .. }
+        | StackList
+        | StackAdd
+        | StackRemove { .. }
+        | StackClear
+        | StackSend { .. } => true,
+        MemoryList { .. }
+        | MemoryUpdate { .. }
+        | MemoryDelete { .. }
+        | ContactConfirm { .. }
+        | InstructionAdd { .. }
+        | InstructionUpdate { .. }
+        | InstructionDelete { .. } => false,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileRef {
+    pub id: String,
+    pub name: String,
+}
+
+/// What the overlay's controls show.
+#[derive(Debug, Clone, Serialize)]
+pub struct Snapshot {
+    pub running: bool,
+    pub capturing: bool,
+    pub profiles: Vec<ProfileRef>,
+    pub answers_to: ssc_core::config::DisplayTarget,
+    pub live: bool,
+    pub opacity: f64,
+    pub font_size: u32,
+    pub size: Option<SizePreset>,
+    pub collapsed: bool,
+    pub show_my_transcript: bool,
+    pub notice: Option<String>,
+}
 
 /// Outcome of the capture self-test (once per agent run).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -93,16 +217,11 @@ pub fn on_a_display(pos: (i32, i32), panel_w: u32, displays: &[(f64, f64, f64, f
     displays.iter().any(|&(x, y, w, h)| px >= x && px < x + w && py >= y && py < y + h)
 }
 
-/// Is ⌥ the only modifier held? (⌥⇧O etc. must not make the panel interactive.)
-pub fn option_alone(option: bool, shift: bool, control: bool, command: bool) -> bool {
-    option && !shift && !control && !command
-}
-
 /// Overlay runtime state, managed by Tauri.
 pub struct OverlayCtl {
     pub display: Arc<DisplayState>,
     visible: AtomicBool,
-    interactive: AtomicBool,
+    collapsed: AtomicBool,
     selftest: Mutex<SelfTest>,
     /// Last style applied (opacity is restored from it after the probe).
     style: Mutex<Overlay>,
@@ -120,14 +239,26 @@ impl OverlayCtl {
         Self {
             display,
             visible: AtomicBool::new(false),
-            interactive: AtomicBool::new(false),
+            collapsed: AtomicBool::new(false),
             selftest: Mutex::new(SelfTest::Pending),
             style: Mutex::new(style),
         }
     }
 
-    pub fn is_interactive(&self) -> bool {
-        self.interactive.load(Ordering::SeqCst)
+    pub fn is_collapsed(&self) -> bool {
+        self.collapsed.load(Ordering::SeqCst)
+    }
+
+    pub fn set_collapsed(&self, on: bool) {
+        self.collapsed.store(on, Ordering::SeqCst);
+    }
+
+    pub fn style(&self) -> Overlay {
+        self.style.lock().unwrap().clone()
+    }
+
+    pub fn notice(&self) -> Option<String> {
+        notice(&self.selftest.lock().unwrap())
     }
 
     pub fn view(&self) -> OverlayView {
@@ -168,7 +299,7 @@ mod panel_class {
     tauri_nspanel::tauri_panel! {
         panel!(OverlayPanel {
             config: {
-                can_become_key_window: false,
+                can_become_key_window: super::keyboard_allowed(),
                 can_become_main_window: false,
                 becomes_key_only_if_needed: true,
                 is_floating_panel: true
@@ -178,16 +309,12 @@ mod panel_class {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)] // AppKit event monitors: the handler receives a raw NSEvent pointer.
+#[allow(unsafe_code)] // objc2 AppKit calls.
 mod mac {
     use super::panel_class::OverlayPanel;
     use super::*;
     use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2_app_kit::{
-        NSAccessibility, NSEvent, NSEventMask, NSEventModifierFlags, NSWindowCollectionBehavior, NSWindowStyleMask,
-    };
-    use std::ptr::NonNull;
+    use objc2_app_kit::{NSAccessibility, NSWindowCollectionBehavior, NSWindowStyleMask};
     use tauri_nspanel::{ManagerExt, WebviewWindowExt};
 
     /// `NSStatusWindowLevel`: above normal and floating windows (Zoom's floating controls), below
@@ -216,7 +343,6 @@ mod mac {
             .build()?;
         let panel = window.to_panel::<OverlayPanel>()?;
         panel.set_level(LEVEL_STATUS);
-        panel.set_ignores_mouse_events(true);
         panel.set_hides_on_deactivate(false);
         panel.set_has_shadow(false);
         panel.set_opaque(false);
@@ -228,7 +354,7 @@ mod mac {
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
         // Via the panel, not raw setStyleMask: it also sets WindowServer's activation-prevention
-        // tag, without which an ⌥-click on the overlay activates the agent and steals focus from
+        // tag, without which a click on the overlay activates the agent and steals focus from
         // the meeting app (measured). Fail closed: no overlay beats one that steals focus.
         if let Err(e) = panel.set_style_mask(NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel) {
             let _ = window.destroy();
@@ -346,78 +472,39 @@ mod mac {
         rx
     }
 
-    pub fn set_interactive(app: &AppHandle, on: bool) {
+    /// Let the panel take the keyboard (`on`: the user clicked into its text box) or hand it
+    /// back. Handing back = order out and in again, which returns key status to the window of
+    /// the app underneath (measured on macOS 26.2; `resignKeyWindow` alone doesn't).
+    pub fn set_keyboard(app: &AppHandle, on: bool) {
+        KEYBOARD.store(on, Ordering::SeqCst);
         let app2 = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if let Ok(p) = app2.get_webview_panel(LABEL) {
-                p.set_ignores_mouse_events(!on);
+            let Ok(p) = app2.get_webview_panel(LABEL) else { return };
+            let ns = p.as_panel();
+            if on {
+                ns.makeKeyWindow();
+            } else if ns.isKeyWindow() {
+                ns.orderOut(None);
+                ns.orderFrontRegardless();
             }
         });
-    }
-
-    /// ⌥ alone held → interactive. A global monitor (events going to other apps; needs the
-    /// Accessibility permission the agent already has) plus a local one (our own windows).
-    /// Called once, on the main thread, from `setup`.
-    pub fn install_option_monitor(app: &AppHandle) {
-        let on_flags = {
-            let app = app.clone();
-            move |flags: NSEventModifierFlags| {
-                let on = option_alone(
-                    flags.contains(NSEventModifierFlags::Option),
-                    flags.contains(NSEventModifierFlags::Shift),
-                    flags.contains(NSEventModifierFlags::Control),
-                    flags.contains(NSEventModifierFlags::Command),
-                );
-                super::on_option(&app, on);
-            }
-        };
-        let f1 = on_flags.clone();
-        let global = block2::RcBlock::new(move |ev: NonNull<NSEvent>| {
-            // SAFETY: AppKit hands the handler a valid event for the duration of the call.
-            f1(unsafe { ev.as_ref() }.modifierFlags());
-        });
-        let local = block2::RcBlock::new(move |ev: NonNull<NSEvent>| -> *mut NSEvent {
-            // SAFETY: as above; returning the event passes it on unchanged.
-            on_flags(unsafe { ev.as_ref() }.modifierFlags());
-            ev.as_ptr()
-        });
-        // SAFETY: the handlers are 'static blocks; the monitors live for the whole process.
-        let tokens: [Option<Retained<AnyObject>>; 2] = unsafe {
-            [
-                NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::FlagsChanged, &global),
-                NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::FlagsChanged, &local),
-            ]
-        };
-        if tokens.iter().any(Option::is_none) {
-            ssc_core::logbus::warn("ssc-agent", "overlay: ⌥ monitor not installed; the overlay stays click-through");
-        }
-        // Process-lifetime monitors: never removed.
-        std::mem::forget(tokens);
     }
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{create, install_option_monitor};
+pub use mac::{create, set_keyboard};
 
 #[cfg(not(target_os = "macos"))]
 pub fn create(_app: &AppHandle, _style: &Overlay) -> tauri::Result<()> {
     Ok(())
 }
 #[cfg(not(target_os = "macos"))]
-pub fn install_option_monitor(_app: &AppHandle) {}
+pub fn set_keyboard(_app: &AppHandle, on: bool) {
+    KEYBOARD.store(on, Ordering::SeqCst);
+}
 
 fn emit<T: Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
     let _ = app.emit_to(LABEL, event, payload);
-}
-
-fn on_option(app: &AppHandle, on: bool) {
-    let ctl = app.state::<OverlayCtl>();
-    if !ctl.visible.load(Ordering::SeqCst) || ctl.interactive.swap(on, Ordering::SeqCst) == on {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    mac::set_interactive(app, on);
-    emit(app, "overlay:interact", on);
 }
 
 #[derive(Clone, Serialize)]
@@ -431,7 +518,8 @@ pub fn apply_style(app: &AppHandle, style: &Overlay) {
     let ctl = app.state::<OverlayCtl>();
     *ctl.style.lock().unwrap() = style.clone();
     if let Some(w) = app.get_webview_window(LABEL) {
-        let _ = w.set_size(tauri::LogicalSize::new(style.width as f64, style.height as f64));
+        let h = if ctl.is_collapsed() { BAR_PT } else { style.height };
+        let _ = w.set_size(tauri::LogicalSize::new(style.width as f64, h as f64));
         #[cfg(target_os = "macos")]
         {
             let (x, y) = mac::position_for(app, style);
@@ -451,9 +539,7 @@ pub fn set_visible(app: &AppHandle, show: bool) {
     let ctl = app.state::<OverlayCtl>();
     ctl.visible.store(show, Ordering::SeqCst);
     if !show {
-        ctl.interactive.store(false, Ordering::SeqCst);
-        #[cfg(target_os = "macos")]
-        mac::set_interactive(app, false);
+        set_keyboard(app, false);
     }
     #[cfg(target_os = "macos")]
     mac::set_visible(app, show);
@@ -607,11 +693,39 @@ mod tests {
     }
 
     #[test]
-    fn only_bare_option_makes_it_interactive() {
-        assert!(option_alone(true, false, false, false));
-        assert!(!option_alone(true, true, false, false)); // ⌥⇧O hotkey
-        assert!(!option_alone(true, false, false, true));
-        assert!(!option_alone(false, false, false, false));
+    fn overlay_commands_never_destroy() {
+        use uuid::Uuid;
+        let id = Uuid::nil();
+        assert!(allowed(&Command::Regenerate { answer_id: id }));
+        assert!(allowed(&Command::Followup { answer_id: None, text: "why".into() }));
+        assert!(allowed(&Command::StackSend { text: None }));
+        assert!(allowed(&Command::InstructionSetActive { id, active: false }));
+        assert!(!allowed(&Command::MemoryDelete { id }));
+        assert!(!allowed(&Command::InstructionDelete { id }));
+        assert!(!allowed(&Command::InstructionAdd { title: None, text: "x".into() }));
+        assert!(!allowed(&Command::ContactConfirm { suggestion_id: id, accept: true }));
+    }
+
+    #[test]
+    fn actions_parse_strictly() {
+        let a: Action = serde_json::from_str(
+            r#"{"kind":"command","command":{"action":"shorter","answer_id":"00000000-0000-0000-0000-000000000000"}}"#,
+        )
+        .expect("command action");
+        assert!(matches!(a, Action::Command { command: Command::Shorter { .. } }));
+        let a: Action = serde_json::from_str(r#"{"kind":"size","size":"xl"}"#).unwrap();
+        assert!(matches!(a, Action::Size { size: SizePreset::Xl }));
+        assert!(serde_json::from_str::<Action>(r#"{"kind":"set_secret","key":"x"}"#).is_err());
+        assert!(serde_json::from_str::<Action>(r#"{"kind":"keyboard","on":true,"extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn presets_fit_the_config_limits() {
+        for p in [SizePreset::S, SizePreset::M, SizePreset::L, SizePreset::Xl] {
+            let (w, h) = preset(p);
+            let o = Overlay { width: w, height: h, ..Overlay::default() }.clamped();
+            assert_eq!((o.width, o.height), (w, h), "{p:?}");
+        }
     }
 
     #[test]

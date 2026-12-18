@@ -177,8 +177,11 @@ pub async fn build(
             None
         }
     };
-    let audio: Vec<Arc<dyn AudioSource>> =
-        vec![Arc::new(ssc_audio::MicSource::default()), Arc::new(ssc_audio::SystemAudioSource::default())];
+    // CR-27: call audio always; the mic only when asked for (answers trigger on call audio only).
+    let mut audio: Vec<Arc<dyn AudioSource>> = vec![Arc::new(ssc_audio::SystemAudioSource::default())];
+    if cfg.listen_mic {
+        audio.push(Arc::new(ssc_audio::MicSource::default()));
+    }
 
     let link = start_transport(&cfg, secrets.clone(), clock.clone()).await?;
     let transport = link.transport.clone();
