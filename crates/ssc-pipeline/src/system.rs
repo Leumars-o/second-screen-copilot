@@ -5,6 +5,7 @@
 //! and only the PC identity / paired phone (device keys, not provider keys) come from the keychain.
 
 use crate::RoutedDecisions;
+use crate::display::{DisplayState, DisplayTee};
 use crate::pipeline::{Extras, FrameSentEvent, Hook, Parts, Pipeline, Settings, TagGate};
 use crate::stt_select::{SttChoice, choose_stt};
 use crate::transport::start_transport;
@@ -31,6 +32,8 @@ pub const TIMING_RING: usize = 4096;
 pub struct System {
     pub pipeline: Pipeline,
     pub transport: Arc<PcTransport>,
+    /// CR-26: what the pipeline sends through; routes answers to the phone and/or the overlay.
+    pub display: Arc<DisplayTee>,
     /// LAN TLS upkeep (CR-4); status `Off` when no `lan_domain` is set.
     pub lan_tls: LanTlsManager,
     pub memory: Arc<SqliteMemory>,
@@ -130,7 +133,13 @@ pub fn tag_gate(m: LocalModels) -> TagGate {
 }
 
 /// Build every real component for `cfg.mode` and start the pipeline (no session yet).
-pub async fn build(cfg: Config, secrets: Arc<dyn SecretStore>, progress: Progress<'_>) -> Result<System> {
+/// `display` (CR-26) is owned by the caller so the phone/overlay choice survives restarts.
+pub async fn build(
+    cfg: Config,
+    secrets: Arc<dyn SecretStore>,
+    progress: Progress<'_>,
+    display: Arc<DisplayState>,
+) -> Result<System> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let dir = data_dir();
     // Ring only; `timing_log` writes the JSONL, one file per UTC day (L7).
@@ -174,6 +183,7 @@ pub async fn build(cfg: Config, secrets: Arc<dyn SecretStore>, progress: Progres
     let link = start_transport(&cfg, secrets.clone(), clock.clone()).await?;
     let transport = link.transport.clone();
     let rtt_src = transport.clone();
+    let display = Arc::new(DisplayTee::new(transport.clone(), display));
 
     let before_postcall = (!models.postcall.is_cloud()).then(|| unload_live_hook(&cfg));
     debug_assert!(cfg.mode == Mode::Cloud || !models.postcall.is_cloud());
@@ -187,7 +197,7 @@ pub async fn build(cfg: Config, secrets: Arc<dyn SecretStore>, progress: Progres
         postcall: models.postcall,
         before_postcall,
         memory: memory.clone(),
-        transport: transport.clone(),
+        transport: display.clone(),
         rtt_ms: Arc::new(move || rtt_src.rtt_ms()),
         clock,
         timing,
@@ -209,6 +219,7 @@ pub async fn build(cfg: Config, secrets: Arc<dyn SecretStore>, progress: Progres
     Ok(System {
         pipeline,
         transport,
+        display,
         lan_tls: link.lan_tls,
         memory,
         decisions,

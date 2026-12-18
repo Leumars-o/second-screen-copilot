@@ -2,15 +2,16 @@
 //! All logic lives in `ssc-pipeline` (and `settings.rs` for UI rules); this file is glue.
 
 use crate::slot::Slot;
-use crate::{permissions, settings};
+use crate::{overlay, permissions, settings};
 use serde::Serialize;
-use ssc_core::config::{Config, data_dir};
+use ssc_core::config::{Config, Overlay, data_dir};
 use ssc_core::protocol::SessionEndReason;
 use ssc_core::secrets::{KeychainStore, Secret, SecretStore};
 use ssc_core::types::{AboutMe, Profile};
+use ssc_pipeline::display::DisplayState;
 use ssc_pipeline::system::{self, System};
 use ssc_pipeline::transport::{revoke_device, store_device};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -30,6 +31,8 @@ pub struct AppState {
     download: Arc<Mutex<Option<String>>>,
     downloading: AtomicBool,
     handle: std::sync::OnceLock<AppHandle>,
+    /// CR-26: phone / overlay routing, kept across system restarts.
+    display: Arc<DisplayState>,
 }
 
 type Res<T> = Result<T, String>;
@@ -62,13 +65,16 @@ impl AppState {
         let progress = move |p: ssc_memory::download::Progress<'_>| {
             *dl.lock().unwrap() = Some(progress_text("embedder", &p));
         };
-        let r = system::build(cfg.clone(), self.secrets.clone(), &progress).await;
+        let r = system::build(cfg.clone(), self.secrets.clone(), &progress, self.display.clone()).await;
         *self.download.lock().unwrap() = None;
         match r {
             Ok(s) => {
                 *self.last_error.lock().unwrap() = None;
                 let need_whisper = system::needs_whisper_download(&s);
                 let s = Arc::new(s);
+                if let Some(app) = self.handle.get() {
+                    overlay::spawn_forwarder(app, s.display.subscribe());
+                }
                 // CR-23: agent.status for the phone. Weak: the pipeline lives inside the system.
                 let weak = Arc::downgrade(&s);
                 let lan: crate::health::LanStatusFn =
@@ -174,10 +180,12 @@ struct StateView {
     /// LAN TLS (CR-4) status from `LanTlsManager`.
     lan_tls: Option<ssc_transport::LanTlsStatus>,
     download: Option<String>,
+    /// CR-26: overlay on screen, taking answers, and its capture self-test.
+    overlay: overlay::OverlayView,
 }
 
 #[tauri::command]
-async fn get_state(st: State<'_, AppState>) -> Res<StateView> {
+async fn get_state(app: AppHandle, st: State<'_, AppState>) -> Res<StateView> {
     let config = st.cfg.lock().unwrap().clone();
     let sys = st.system.get();
     let keys = settings::UI_SECRETS
@@ -223,16 +231,68 @@ async fn get_state(st: State<'_, AppState>) -> Res<StateView> {
         version: crate::cli::version(),
         lan_tls: sys.as_ref().map(|s| s.lan_tls.status()),
         download: st.download.lock().unwrap().clone(),
+        overlay: app.state::<overlay::OverlayCtl>().view(),
     })
 }
 
 #[tauri::command]
-async fn save_config(st: State<'_, AppState>, config: Config) -> Res<()> {
+async fn save_config(app: AppHandle, st: State<'_, AppState>, config: Config) -> Res<()> {
     let c = settings::sanitize(config)?;
     c.save(&Config::default_path()).map_err(err)?;
+    apply_overlay(&app, &c.overlay);
     *st.cfg.lock().unwrap() = c;
     st.restart().await;
     Ok(())
+}
+
+// ---------- CR-26: overlay ----------
+
+fn apply_overlay(app: &AppHandle, o: &Overlay) {
+    app.state::<AppState>().display.set_target(o.answers_to);
+    overlay::apply_style(app, o);
+}
+
+/// Display target and overlay look, applied live: no agent restart, so a call keeps going.
+#[tauri::command]
+async fn set_overlay(app: AppHandle, st: State<'_, AppState>, overlay: Overlay) -> Res<()> {
+    let o = overlay.clamped();
+    let c = {
+        let mut cfg = st.cfg.lock().unwrap();
+        cfg.overlay = o.clone();
+        cfg.clone()
+    };
+    c.save(&Config::default_path()).map_err(err)?;
+    apply_overlay(&app, &o);
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_overlay(app: AppHandle) -> Res<bool> {
+    Ok(overlay::toggle(&app))
+}
+
+/// The user dragged the overlay (only possible while ⌥ is held): keep the spot, debounced.
+fn remember_overlay_position(app: &AppHandle, seq: &Arc<AtomicU64>) {
+    let mine = seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let (app, seq) = (app.clone(), seq.clone());
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        if seq.load(Ordering::SeqCst) != mine {
+            return;
+        }
+        let Some(w) = app.get_webview_window(overlay::LABEL) else { return };
+        let (Ok(scale), Ok(pos)) = (w.scale_factor(), w.outer_position()) else { return };
+        let p = pos.to_logical::<f64>(scale);
+        let st = app.state::<AppState>();
+        let c = {
+            let mut cfg = st.cfg.lock().unwrap();
+            cfg.overlay.position = Some((p.x.round() as i32, p.y.round() as i32));
+            cfg.clone()
+        };
+        if let Err(e) = c.save(&Config::default_path()) {
+            ssc_core::logbus::warn("ssc-agent", format!("overlay position not saved: {e}"));
+        }
+    });
 }
 
 #[tauri::command]
@@ -509,6 +569,9 @@ fn on_hotkey(app: &AppHandle, action: Hotkey) {
                 }
             }
             Hotkey::Tray => toggle_tray(&app),
+            Hotkey::Overlay => {
+                overlay::toggle(&app);
+            }
         }
     });
 }
@@ -524,6 +587,8 @@ enum Hotkey {
     /// CR-25: add the focused window to the multi-capture stack.
     StackAdd,
     Tray,
+    /// CR-26: show / hide the on-screen overlay.
+    Overlay,
 }
 
 fn register_hotkeys(app: &AppHandle, cfg: &Config) -> Vec<(Shortcut, Hotkey)> {
@@ -535,6 +600,7 @@ fn register_hotkeys(app: &AppHandle, cfg: &Config) -> Vec<(Shortcut, Hotkey)> {
         (&cfg.hotkeys.screen_instruction, Hotkey::Instruction),
         (&cfg.hotkeys.screen_stack_add, Hotkey::StackAdd),
         (&cfg.hotkeys.tray_toggle, Hotkey::Tray),
+        (&cfg.hotkeys.overlay_toggle, Hotkey::Overlay),
     ] {
         match spec.parse::<Shortcut>() {
             Ok(s) => match app.global_shortcut().register(s) {
@@ -561,14 +627,20 @@ pub fn run() {
         download: Arc::default(),
         downloading: AtomicBool::new(false),
         handle: std::sync::OnceLock::new(),
+        display: Arc::new(DisplayState::new(cfg.overlay.answers_to)),
     };
+    let overlay_ctl = overlay::OverlayCtl::new(state.display.clone(), cfg.overlay.clone());
     let hotkeys: Arc<Mutex<Vec<(Shortcut, Hotkey)>>> = Arc::default();
     let hk = hotkeys.clone();
-    tauri::Builder::default()
-        // Must be the first plugin. A second launch (e.g. from a terminal while the menu-bar
-        // instance runs) would fail to bind the LAN port; instead it hands over and exits, and
-        // the running instance shows its window.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_settings(app)))
+    // Must be the first plugin. A second launch (e.g. from a terminal while the menu-bar instance
+    // runs) would fail to bind the LAN port; instead it hands over and exits, and the running
+    // instance shows its window.
+    let builder =
+        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_settings(app)));
+    // CR-26: NSPanel support for the overlay.
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_nspanel::init());
+    builder
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
@@ -583,6 +655,7 @@ pub fn run() {
                 .build(),
         )
         .manage(state)
+        .manage(overlay_ctl)
         .invoke_handler(tauri::generate_handler![
             get_state,
             save_config,
@@ -606,7 +679,9 @@ pub fn run() {
             unpair,
             debug_stats,
             permission_checklist,
-            request_permission
+            request_permission,
+            set_overlay,
+            toggle_overlay
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -618,9 +693,13 @@ pub fn run() {
             let instruction = MenuItem::with_id(app, "instruction", "Save screen as instruction", true, None::<&str>)?;
             let stack_add =
                 MenuItem::with_id(app, "stack_add", "Add screen to stack (send from phone)", true, None::<&str>)?;
+            let overlay_item = MenuItem::with_id(app, "overlay", "Show / hide overlay", true, None::<&str>)?;
             let open = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&capture, &answer, &screen, &instruction, &stack_add, &open, &quit])?;
+            let menu = Menu::with_items(
+                app,
+                &[&capture, &answer, &screen, &instruction, &stack_add, &overlay_item, &open, &quit],
+            )?;
             app.manage(CaptureItem(capture));
             let mut tray = TrayIconBuilder::with_id(TRAY_ID).tooltip("Copilot: idle").menu(&menu).on_menu_event(
                 |app, ev| match ev.id.as_ref() {
@@ -629,6 +708,7 @@ pub fn run() {
                     "screen" => on_hotkey(app, Hotkey::Screen),
                     "instruction" => on_hotkey(app, Hotkey::Instruction),
                     "stack_add" => on_hotkey(app, Hotkey::StackAdd),
+                    "overlay" => on_hotkey(app, Hotkey::Overlay),
                     "settings" => show_settings(app),
                     "quit" => {
                         let app = app.clone();
@@ -646,6 +726,27 @@ pub fn run() {
             tray.build(app)?;
 
             *hotkeys.lock().unwrap() = register_hotkeys(app.handle(), &cfg);
+
+            // CR-26: the overlay panel exists from launch (hidden), so showing it is instant.
+            match overlay::create(app.handle(), &cfg.overlay) {
+                Ok(()) => {
+                    overlay::install_option_monitor(app.handle());
+                    if let Some(w) = app.get_webview_window(overlay::LABEL) {
+                        let (app2, seq) = (app.handle().clone(), Arc::new(AtomicU64::new(0)));
+                        w.on_window_event(move |e| {
+                            if matches!(e, tauri::WindowEvent::Moved(_))
+                                && app2.state::<overlay::OverlayCtl>().is_interactive()
+                            {
+                                remember_overlay_position(&app2, &seq);
+                            }
+                        });
+                    }
+                    if cfg.overlay.answers_to.includes_overlay() {
+                        overlay::set_visible(app.handle(), true);
+                    }
+                }
+                Err(e) => ssc_core::logbus::error("ssc-agent", format!("overlay could not be created: {e}")),
+            }
 
             // Closing the window hides it; the agent keeps running in the tray.
             if let Some(w) = app.get_webview_window("main") {
@@ -686,6 +787,7 @@ mod tests {
             &h.screen_instruction,
             &h.screen_stack_add,
             &h.tray_toggle,
+            &h.overlay_toggle,
         ] {
             assert!(spec.parse::<Shortcut>().is_ok(), "{spec}");
         }

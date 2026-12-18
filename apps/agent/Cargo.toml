@@ -25,11 +25,13 @@ ssc-memory = { path = "../../crates/ssc-memory" }
 base64 = "0.22"
 ssc-crypto = { path = "../../crates/ssc-crypto" }
 ssc-transport = { path = "../../crates/ssc-transport" }
+# CR-26: the overlay self-test captures its own panel through ScreenCaptureKit.
+ssc-screen = { path = "../../crates/ssc-screen" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 uuid.workspace = true
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 
@@ -37,6 +39,10 @@ tauri-plugin-single-instance = "2"
 # AVCaptureDevice microphone status/request (permissions.rs).
 objc2 = "0.6"
 block2 = "0.6"
+# CR-26 overlay: NSPanel (non-activating, click-through), ⌥ flags monitor.
+tauri-nspanel = "2.1.1"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSEvent", "NSResponder", "NSWindow", "NSPanel", "NSView", "NSAccessibilityProtocols", "NSBox", "NSColor"] }
 
 [lints]
 workspace = true

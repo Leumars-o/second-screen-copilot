@@ -6,7 +6,8 @@
 //! 3. **Trigger**: `ssc_trigger::TriggerEngine` (hotkey, question, screen change, timer).
 //! 4. **Context**: `ssc_context::retrieve_and_assemble` over the memory store.
 //! 5. **Route**: `ssc_router::AnswerRouter` (failover, strong tier, redaction, local-only).
-//! 6. **Push**: `answer.start` / `answer.delta` / `answer.end` over [`Parts::transport`].
+//! 6. **Push**: `answer.start` / `answer.delta` / `answer.end` over [`Parts::transport`] (through
+//!    [`display::DisplayTee`] in the real system: phone, on-screen overlay or both, CR-26).
 //! 7. (phone renders)
 //! 8. **Commands**: regenerate, shorter, number, follow-up, expand all, pin, feedback, memory
 //!    edits, contact confirmation, standing instructions (CR-24, [`instructions`]), the multi-capture
@@ -22,6 +23,7 @@
 pub mod clock;
 pub mod debug_log;
 pub mod decision;
+pub mod display;
 pub mod instructions;
 pub mod limits;
 pub mod loopback_phone;

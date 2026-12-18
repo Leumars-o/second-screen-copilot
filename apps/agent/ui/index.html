@@ -45,6 +45,25 @@
     </section>
 
     <section>
+      <h2>Display</h2>
+      <p class="muted">Where answer cards appear. The overlay floats over every app, never takes focus and lets clicks through. Hold ⌥ to drag it or scroll its earlier answers. It is hidden from screen sharing, and the agent checks this on this Mac the first time the overlay is shown. If the check fails, answers stay on the phone. <span id="overlay-hotkey"></span></p>
+      <form id="display" class="grid">
+        <label>Answers go to
+          <select name="answers_to"><option value="phone">Phone</option><option value="overlay">Overlay on this screen</option><option value="both">Both</option></select>
+        </label>
+        <label>Opacity <input name="opacity" type="range" min="0.2" max="1" step="0.05"></label>
+        <label>Width (pt) <input name="width" type="number" min="280" max="900" step="10"></label>
+        <label>Height (pt) <input name="height" type="number" min="120" max="900" step="10"></label>
+        <label>Text size (pt) <input name="font_size" type="number" min="11" max="28"></label>
+      </form>
+      <div class="row">
+        <button id="overlay-toggle" class="secondary">Show overlay</button>
+        <button id="overlay-reset" class="secondary">Move back to top centre</button>
+      </div>
+      <p class="muted" id="overlay-status"></p>
+    </section>
+
+    <section>
       <h2>About me</h2>
       <form id="about" class="grid">
         <label>Name <input name="name"></label>

@@ -5,6 +5,7 @@
 mod app;
 mod cli;
 mod health;
+mod overlay;
 mod permissions;
 mod settings;
 mod slot;

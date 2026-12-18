@@ -42,6 +42,65 @@ pub struct Config {
     /// a link to it with the pairing payload in the fragment, so the phone's camera opens and pairs
     /// in one step. None = the QR holds the raw JSON (scan it from inside the app).
     pub pwa_url: Option<String>,
+    /// CR-26: where answers are shown (phone, on-screen overlay, or both) and how the overlay looks.
+    pub overlay: Overlay,
+}
+
+/// CR-26: where answer cards appear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayTarget {
+    /// Only the phone (nothing on the PC screen). The default.
+    #[default]
+    Phone,
+    /// Only the on-screen overlay (the phone still gets them while the overlay is hidden).
+    Overlay,
+    /// Both.
+    Both,
+}
+
+impl DisplayTarget {
+    pub fn includes_phone(self) -> bool {
+        matches!(self, Self::Phone | Self::Both)
+    }
+    pub fn includes_overlay(self) -> bool {
+        matches!(self, Self::Overlay | Self::Both)
+    }
+}
+
+/// CR-26: the on-screen overlay (a click-through panel hidden from screen capture).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Overlay {
+    pub answers_to: DisplayTarget,
+    /// Whole-panel opacity, 0.2–1.0.
+    pub opacity: f64,
+    /// Panel width in points, 280–900.
+    pub width: u32,
+    /// Panel height in points, 120–900.
+    pub height: u32,
+    /// Answer text size in points, 11–28.
+    pub font_size: u32,
+    /// Top-left corner in points (global screen coordinates) after the user moved it.
+    /// None = top centre of the main display, under the camera.
+    pub position: Option<(i32, i32)>,
+}
+
+impl Overlay {
+    /// Clamp every number into its range (a hand-edited config can't break the panel).
+    pub fn clamped(mut self) -> Self {
+        self.opacity = if self.opacity.is_finite() { self.opacity.clamp(0.2, 1.0) } else { 0.85 };
+        self.width = self.width.clamp(280, 900);
+        self.height = self.height.clamp(120, 900);
+        self.font_size = self.font_size.clamp(11, 28);
+        self
+    }
+}
+
+impl Default for Overlay {
+    fn default() -> Self {
+        Self { answers_to: DisplayTarget::Phone, opacity: 0.85, width: 440, height: 320, font_size: 15, position: None }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +115,8 @@ pub struct Hotkeys {
     pub screen_instruction: String,
     /// CR-25: add the focused window to the multi-capture stack (sent from the phone).
     pub screen_stack_add: String,
+    /// CR-26: show / hide the on-screen overlay. Hidden, its answers go to the phone.
+    pub overlay_toggle: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,6 +190,7 @@ impl Default for Config {
             lan_zone_id: None,
             screen_watch: false,
             pwa_url: None,
+            overlay: Overlay::default(),
         }
     }
 }
@@ -143,6 +205,7 @@ impl Default for Hotkeys {
             screen_answer: "Alt+Shift+S".into(),
             screen_instruction: "Alt+Shift+I".into(),
             screen_stack_add: "Alt+Shift+A".into(),
+            overlay_toggle: "Alt+Shift+O".into(),
         }
     }
 }
@@ -235,6 +298,32 @@ mod tests {
         assert!(!c.keep_transcripts);
         assert_eq!(c.models.gemini_tier, GeminiTier::Paid);
         assert!(!c.testing && !c.redact_emails && c.lan_domain.is_none());
+    }
+
+    #[test]
+    fn cr26_overlay_defaults_parse_and_clamp() {
+        // An older config without [overlay] keeps answers on the phone.
+        let c: Config = toml::from_str("mode = \"cloud\"\n").unwrap();
+        assert_eq!(c.overlay, Overlay::default());
+        assert_eq!(c.overlay.answers_to, DisplayTarget::Phone);
+        assert_eq!(c.hotkeys.overlay_toggle, "Alt+Shift+O");
+
+        let c: Config =
+            toml::from_str("[overlay]\nanswers_to = \"both\"\nopacity = 3.0\nwidth = 10\nposition = [40, 60]\n")
+                .unwrap();
+        assert_eq!(c.overlay.answers_to, DisplayTarget::Both);
+        assert_eq!(c.overlay.position, Some((40, 60)));
+        let o = c.overlay.clamped();
+        assert_eq!((o.opacity, o.width, o.height, o.font_size), (1.0, 280, 320, 15));
+        assert_eq!(Overlay { opacity: f64::NAN, ..Overlay::default() }.clamped().opacity, 0.85);
+
+        for (t, phone, overlay) in [
+            (DisplayTarget::Phone, true, false),
+            (DisplayTarget::Overlay, false, true),
+            (DisplayTarget::Both, true, true),
+        ] {
+            assert_eq!((t.includes_phone(), t.includes_overlay()), (phone, overlay), "{t:?}");
+        }
     }
 
     #[test]

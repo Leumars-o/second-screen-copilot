@@ -65,6 +65,7 @@ pub fn sanitize(mut c: Config) -> Result<Config, String> {
     {
         return Err(e.to_string());
     }
+    c.overlay = c.overlay.clamped();
     if c.lan_port == 0 {
         return Err("LAN port must be 1-65535.".into());
     }

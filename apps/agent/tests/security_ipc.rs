@@ -39,6 +39,10 @@ const COMMANDS: &[&str] = &[
     "debug_stats",
     "permission_checklist",
     "request_permission",
+    // CR-26 (reviewed): overlay. `set_overlay` takes the display target and numbers (clamped);
+    // `toggle_overlay` takes nothing. Both return only a bool or nothing. No secrets, no paths.
+    "set_overlay",
+    "toggle_overlay",
 ];
 
 fn handler_list(app: &str) -> Vec<String> {
@@ -142,6 +146,26 @@ fn webview_permissions_and_csp_are_minimal() {
     assert!(!csp.contains("http:") && !csp.contains("https:") && !csp.contains('*'), "no remote origins: {csp}");
     assert!(conf["app"]["security"].get("dangerousDisableAssetCspModification").is_none());
     assert!(conf["plugins"].is_null() || conf["plugins"].as_object().is_some_and(|p| p.is_empty()));
+}
+
+/// CR-26: the overlay window only listens to events and can be dragged. Nothing else.
+#[test]
+fn overlay_window_permissions_are_minimal() {
+    let caps: serde_json::Value = serde_json::from_str(&read("capabilities/overlay.json")).unwrap();
+    assert_eq!(caps["windows"], serde_json::json!(["overlay"]));
+    assert_eq!(
+        caps["permissions"],
+        serde_json::json!(["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-start-dragging"])
+    );
+    // Answer text is model output: the overlay renders it as text, never as HTML, and the page
+    // calls no commands.
+    let js = read("ui/overlay.js");
+    for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "new Function", "document.write", "invoke("] {
+        assert!(!js.contains(bad), "ui/overlay.js uses {bad}");
+    }
+    let html = read("ui/overlay.html");
+    assert!(!html.contains("<script>"), "inline script in overlay.html");
+    assert!(html.contains(r#"aria-hidden="true""#), "overlay must stay out of the accessibility tree");
 }
 
 #[test]

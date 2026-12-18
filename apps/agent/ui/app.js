@@ -56,7 +56,9 @@ async function refreshState() {
     ? `Speech-to-text: ${state.stt || "none"} · screen reader: ${state.screen_available ? "on" : "unavailable"}`
     : "";
   const h = state.config.hotkeys;
-  $("#hotkeys").textContent = `Hotkeys: capture ${h.capture_toggle} · answer now ${h.answer_now} · answer from screen ${h.screen_answer} · save screen as instruction ${h.screen_instruction} · add screen to stack ${h.screen_stack_add} · hide tray ${h.tray_toggle}`;
+  $("#hotkeys").textContent = `Hotkeys: capture ${h.capture_toggle} · answer now ${h.answer_now} · answer from screen ${h.screen_answer} · save screen as instruction ${h.screen_instruction} · add screen to stack ${h.screen_stack_add} · overlay ${h.overlay_toggle} · hide tray ${h.tray_toggle}`;
+  $("#overlay-hotkey").textContent = `${h.overlay_toggle} shows or hides it.`;
+  renderOverlayStatus();
   $("#instr-hotkey").textContent = `${h.screen_instruction} saves the focused window as an instruction and turns it on.`;
   $("#phone-info").textContent = state.phone ? `Paired: ${state.phone} — ${state.link ?? ""}` : "No phone paired.";
   $("#lan-tls").textContent = lanTlsText(state.lan_tls);
@@ -85,6 +87,41 @@ function renderSettings() {
     setField(f, k, c[k]);
   }
   for (const k of ["gemini_tier", "strong_model", "strong_base_url", "decision_cloud_base_url"]) setField(f, k, c.models[k]);
+}
+
+// ---------- CR-26: display ----------
+
+const SELFTEST_TEXT = /** @type {Record<string, string>} */ ({
+  pending: "not checked yet (runs the first time the overlay is shown)",
+  running: "checking…",
+  hidden: "hidden from screen capture on this Mac ✓",
+  visible: "VISIBLE to screen capture on this Mac, so answers stay on the phone",
+});
+
+function renderOverlayStatus() {
+  const o = state.overlay;
+  /** @type {HTMLButtonElement} */ ($("#overlay-toggle")).textContent = o.visible ? "Hide overlay" : "Show overlay";
+  const test = o.selftest.state === "unknown" ? `couldn't check (${o.selftest.detail}), so answers stay on the phone` : SELFTEST_TEXT[o.selftest.state];
+  const target = state.config.overlay.answers_to;
+  const live = o.live ? "showing answers" : target === "phone" ? "not used for answers" : "not showing answers (they go to the phone)";
+  $("#overlay-status").textContent = `Overlay: ${o.visible ? "on screen" : "hidden"} · ${live} · capture check: ${test}`;
+}
+
+function renderDisplay() {
+  const f = form("#display");
+  for (const k of ["answers_to", "opacity", "width", "height", "font_size"]) setField(f, k, state.config.overlay[k]);
+}
+
+/** Applied live (no restart), so switching mid-call keeps the call going. */
+async function saveDisplay(/** @type {boolean} */ resetPosition = false) {
+  const f = form("#display");
+  const o = structuredClone(state.config.overlay);
+  o.answers_to = getField(f, "answers_to");
+  for (const k of ["opacity", "width", "height", "font_size"]) o[k] = Number(getField(f, k));
+  if (resetPosition) o.position = null;
+  await call("set_overlay", { overlay: o });
+  await refreshState();
+  renderDisplay();
 }
 
 function renderKeys() {
@@ -305,6 +342,7 @@ async function refreshDebug() {
 async function refreshAll() {
   await refreshState();
   renderSettings();
+  renderDisplay();
   renderKeys();
   await renderChecklist();
   await renderProfiles();
@@ -386,6 +424,13 @@ $("#instr-file").onchange = async (e) => {
   input.value = "";
   await renderInstructions(true);
 };
+form("#display").onchange = () => saveDisplay().catch(() => {});
+form("#display").onsubmit = (e) => e.preventDefault();
+$("#overlay-toggle").onclick = async () => {
+  await call("toggle_overlay");
+  await refreshState();
+};
+$("#overlay-reset").onclick = () => saveDisplay(true).catch(() => {});
 form("#settings").onsubmit = async (e) => {
   e.preventDefault();
   const f = form("#settings");

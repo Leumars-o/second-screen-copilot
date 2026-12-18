@@ -4,7 +4,7 @@ Nov 11, 2026 · @albert Johnson
 
 ## Overview
 
-Second Screen Copilot is a real-time AI assistant for live calls: a light agent on the PC reads the screen and the conversation, and answers stream to the user's phone in under 1.5 seconds. Putting the output on a second device means nothing ever shows up in a screen-share, with no overlay tricks needed.
+Second Screen Copilot is a real-time AI assistant for live calls: a light agent on the PC reads the screen and the conversation, and answers stream to the user's phone in under 1.5 seconds. By default the output goes to a second device, so nothing ever shows up in a screen-share. Optionally (CR-26) answers can also, or instead, appear in an on-screen overlay that is excluded from screen capture, and the agent proves this with a self-test on first show.
 
 **Who it's for:** sales reps, founders on investor calls, account managers, and contact-center and people wanting to put their thoughts together.
 
@@ -12,7 +12,7 @@ Second Screen Copilot is a real-time AI assistant for live calls: a light agent 
 
 | Area | Cluely | Second Screen Copilot |
 | --- | --- | --- |
-| Where answers appear | Overlay on the PC, hidden with paid stealth tech | Phone (or watch): nothing on the shared screen |
+| Where answers appear | Overlay on the PC, hidden with paid stealth tech | Phone (or watch): nothing on the shared screen. Optional capture-excluded overlay on the PC, which is only used once its self-test passes; otherwise answers go to the phone |
 | Speed | Reported 4–7 s in a competitor's tests | Target under 1.5 s to the first word |
 | Models | Their cloud | Bring your own API key, or fully local |
 | Data | Central cloud; 2025 breach exposed 83,000+ users | Local-first, end-to-end encrypted relay |
